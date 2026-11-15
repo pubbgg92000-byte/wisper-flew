@@ -1,8 +1,8 @@
 # OpenFlow Product Requirements Document
 
-**Status:** macOS local beta implemented; permission/device compatibility validation pending  
-**Version:** 0.9  
-**Date:** 6 November 2026
+**Status:** macOS beta with optional cloud (BYO key) speech + AI cleanup implemented; app-compatibility validation pending  
+**Version:** 0.10  
+**Date:** 15 November 2026
 
 ## 1. Product summary
 
@@ -19,7 +19,7 @@ Built-in dictation often preserves filler words, handles corrections poorly, and
 - Reliable macOS-first system-wide dictation.
 - Free default path with no account.
 - Local audio/transcript handling by default.
-- Replaceable speech engines: Apple Speech initially, fully local Whisper next, optional user-supplied providers later.
+- Replaceable speech engines: optional user-supplied cloud providers (Groq, OpenAI; implemented in 0.10), Apple on-device Speech as the no-key default and fallback, fully local Whisper next.
 - Reusable Swift library and stable provider interface.
 - Clear installation, permissions, recovery, and failure states.
 - Phased parity with high-value modern dictation workflows.
@@ -77,6 +77,25 @@ Built-in dictation often preserves filler words, handles corrections poorly, and
 - Microphone picker, ranking, and hot-plug recovery.
 - Self-correction handling such as “Tuesday—sorry—Wednesday”.
 - Launch at login and a guided permission/setup checklist.
+
+### 0.10 — Wispr-style workflow (implemented, 15 Nov 2026)
+
+The user chose cloud APIs for speech and cleanup. Everything below is opt-in via the user's own API key; with no key the app keeps the on-device path.
+
+| Capability | Implementation |
+|---|---|
+| Cloud transcription | 16 kHz mono WAV in memory → OpenAI-compatible `/audio/transcriptions` (Groq `whisper-large-v3-turbo` default; OpenAI `gpt-4o-transcribe`/`whisper-1`). Dictionary + snippet triggers sent as `prompt` vocabulary hint. Apple on-device fallback on error. |
+| AI cleanup | `/chat/completions` (Groq `openai/gpt-oss-120b` — Llama 3.3 70B was retired by Groq in Aug 2026; OpenAI `gpt-4o-mini`). Levels none/light/full. Strict original prompt: rewrite only, never answer; self-corrections, lists, punctuation. Output sanitizer + "looks like an answer" guard. 8 s timeout → raw transcript + local `TextCleaner`. |
+| Context awareness | Frontmost bundle id (+ window title for browsers) → casual / formal / code / neutral style. Optional selected-text context via Accessibility (off by default). |
+| Command mode | Trigger + Shift while text is selected → spoken instruction applied to the selection (AX selected text, ⌘C fallback) and pasted over it. |
+| Dictionary & snippets | Used in the transcription hint, as preferred spellings in the cleanup prompt, and applied locally. Snippets are protected with placeholder tokens so the model cannot reword them. |
+| Shortcut | CGEventTap (Input Monitoring) with NSEvent fallback. Default: hold Fn/Globe; also Right ⌥, Right ⌘, or a custom chord. Hold-to-talk, double-tap lock, toggle, push-to-talk; Esc cancels; other keys cancel a held trigger. Pure `HotkeyStateMachine` in core. Existing installs migrated once to hold-or-double-tap. |
+| Insertion | ⌘V via CGEvent, previous clipboard (all types) restored after 0.8 s unless the user copied something new; transient pasteboard marker; clear message + clipboard fallback without Accessibility. |
+| Overlay | Non-activating floating pill with live waveform, hands-free/command/processing/success/error states. |
+| Settings | AI tab: provider, Keychain-stored keys, model ids, cleanup level, context toggles, fallback, test connection. History stores raw + cleaned + app + engine. |
+| Permissions | Live Accessibility / Input Monitoring / Microphone / Speech cards with Settings deep links, stale-grant reset (`tccutil` for OpenFlow's bundle id only), Globe-key warning, signing status. Build script signs with a stable identity (env, local self-signed, Apple Development / Developer ID) before falling back to ad-hoc. |
+
+Not yet done: automatic vocabulary learning, streaming/partial transcripts, microphone picker, persisted failed-audio retry, notarised distribution.
 
 ### P2 — contextual intelligence
 
@@ -242,11 +261,11 @@ PRD, Swift package, deterministic cleanup tests, menu-bar MVP, toggle shortcut, 
 
 ### Milestone 1 — dependable local beta (partially complete)
 
-Completed: floating status UI, toggle/push-to-talk shortcuts, local history, dictionary/snippets, language selection, cancellation, onboarding, launch at login, ad-hoc signed build and installer. Remaining for a public v1: bundled Whisper fallback/model manager, explicit microphone selector, persisted failed-audio retry, Apple Developer signing/notarisation, and a compatibility matrix on real target apps.
+Completed: floating status UI, toggle/push-to-talk shortcuts, local history, dictionary/snippets, language selection, cancellation, onboarding, launch at login, build and installer (stable-identity signing since 0.10). Remaining for a public v1: bundled Whisper fallback/model manager, explicit microphone selector, persisted failed-audio retry, Apple Developer signing/notarisation, and a compatibility matrix on real target apps.
 
-### Milestone 2 — smart workflow
+### Milestone 2 — smart workflow (largely complete in 0.10 via BYO-key cloud)
 
-Safe cursor context, styles, correction engine, optional local-LLM cleanup, selected-text transforms, embedding API, and IPC.
+Done: destination styles, AI correction/cleanup with local fallback, selected-text transforms (command mode). Remaining: optional local-LLM cleanup, inspectable vocabulary learning, embedding API, and IPC.
 
 ### Milestone 3 — cross-platform
 
@@ -255,7 +274,7 @@ Windows implementation followed by separately scoped mobile feasibility work.
 ## 17. Open decisions
 
 - Default local Whisper model size versus download, latency, memory, and accuracy.
-- Clipboard restoration behavior across diverse applications.
+- Clipboard restoration timing (currently 0.8 s) across diverse applications.
 - Signing/notarisation ownership and update distribution.
 - License choice; Apache-2.0 is recommended for reuse and explicit patent terms.
 - Hardware and language quality gates for stable v1.
