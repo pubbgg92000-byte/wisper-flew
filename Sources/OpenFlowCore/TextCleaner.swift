@@ -85,5 +85,26 @@ public struct TextCleaner: Sendable {
         }
         return value
     }
+
+    /// Applies snippet expansions and dictionary replacements only, without other cleanup.
+    public func applyReplacements(_ input: String, dictionary: [DictionaryEntry], snippets: [Snippet]) -> String {
+        var value = input
+        for snippet in snippets where snippet.isEnabled && !snippet.trigger.isEmpty {
+            let escaped = NSRegularExpression.escapedPattern(for: snippet.trigger)
+            value = value.replacingOccurrences(of: "(?i)\\b\(escaped)\\b", with: NSRegularExpression.escapedTemplate(for: snippet.expansion), options: .regularExpression)
+        }
+        value = applyDictionary(value, dictionary: dictionary)
+        return value
+    }
+
+    /// Replaces spoken forms with their preferred written forms (case-insensitive, whole words).
+    public func applyDictionary(_ input: String, dictionary: [DictionaryEntry]) -> String {
+        var value = input
+        for entry in dictionary where entry.isEnabled && !entry.spoken.isEmpty {
+            let escaped = NSRegularExpression.escapedPattern(for: entry.spoken)
+            value = value.replacingOccurrences(of: "(?i)\\b\(escaped)\\b", with: NSRegularExpression.escapedTemplate(for: entry.replacement), options: .regularExpression)
+        }
+        return value
+    }
 }
 
