@@ -71,6 +71,25 @@ final class DictationController {
         model.stateText = "Command mode — say how to change the selected text"
     }
 
+    /// Dedicated hands-free shortcut: start locked, or finish if already recording.
+    func handsFreeToggle() {
+        switch phase {
+        case .idle:
+            machine.mode = model.settings.shortcutMode
+            machine.startedExternally()
+            startRecording(command: false)
+            if phase == .recording {
+                overlay.update(.locked)
+                model.stateText = "Hands-free — press the hands-free shortcut again to finish, Esc to cancel"
+            }
+        case .recording:
+            machine.reset()
+            stopAndProcess()
+        case .processing:
+            break
+        }
+    }
+
     // MARK: Menu / dashboard
 
     func toggleFromUI() {

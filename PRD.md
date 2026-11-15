@@ -95,6 +95,8 @@ The user chose cloud APIs for speech and cleanup. Everything below is opt-in via
 | Settings | AI tab: provider, Keychain-stored keys, model ids, cleanup level, context toggles, fallback, test connection. History stores raw + cleaned + app + engine. |
 | Permissions | Live Accessibility / Input Monitoring / Microphone / Speech cards with Settings deep links, stale-grant reset (`tccutil` for OpenFlow's bundle id only), Globe-key warning, signing status. Build script signs with a stable identity (env, local self-signed, Apple Development / Developer ID) before falling back to ad-hoc. |
 
+0.11 (15 Nov 2026): shortcut recorder in Settings with separate recordable shortcuts for push-to-talk, hands-free (default double-tap), command mode and cancel. It distinguishes left/right modifiers, supports fn and modifier-only combos, detects conflicts and macOS system shortcuts, and migrates the old single-trigger settings. Matching lives in `ShortcutMatcher` in core.
+
 Not yet done: automatic vocabulary learning, streaming/partial transcripts, microphone picker, persisted failed-audio retry, notarised distribution.
 
 ### P2 — contextual intelligence

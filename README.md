@@ -6,7 +6,7 @@ This is an independent implementation. It is not affiliated with or endorsed by 
 
 ## Features
 
-- **Hold Fn to talk.** Hold the Fn/🌐 key (or Right ⌥, Right ⌘, or a custom chord), speak, and let go. **Double-tap** for hands-free, then press once more to finish. **Esc** cancels.
+- **Hold Fn to talk.** Hold Fn/🌐, speak, and let go. **Double-tap** for hands-free, then press once more to finish. **Esc** cancels. Every shortcut can be recorded in Settings, including Right ⌥, Right ⌘, Left ⌃, ⌃⌥, ⌥ Space and so on.
 - **Cloud speech-to-text (bring your own key).** Groq `whisper-large-v3-turbo` by default, or OpenAI `gpt-4o-transcribe` / `whisper-1`. Your dictionary is sent as a vocabulary hint.
 - **AI cleanup.** Removes fillers, fixes grammar and punctuation, keeps only the corrected version when you change your mind ("…Tuesday, no wait, Wednesday"), and turns spoken lists into real lists. It only rewrites what you said and never answers it. There are three levels: None, Light, and Full. If the model errors or takes longer than 8 seconds, OpenFlow falls back to the raw transcript plus local rule-based cleanup.
 - **Context awareness.** The tone follows the frontmost app: casual in Slack, Messages, WhatsApp, and Discord; formal in Mail, Outlook, and Gmail/Outlook in a browser; code-friendly in Xcode, VS Code, Cursor, Terminal, Warp, iTerm, and JetBrains IDEs (identifiers, camelCase/snake_case, and no extra prose). Optionally, selected text is sent as context.
@@ -38,15 +38,33 @@ open ~/Applications/OpenFlow.app
 3. **Free up the Globe key.** Go to System Settings → Keyboard → "Press 🌐 key to" and choose **Do Nothing**, so Fn doesn't also open emoji or Apple Dictation. You can also choose Right Option as the dictation key in Settings.
 4. Click into any text field, **hold Fn**, speak, and let go.
 
-## Shortcut behaviour
+## Shortcuts
 
-| Mode (Settings → Behavior) | What happens |
-|---|---|
-| Hold to talk · double-tap for hands-free (default) | Hold the key while speaking and release to insert. Double-tap to keep listening, then press again to insert. A single quick tap is ignored. |
-| Press to start · press again to stop | Toggle. |
-| Hold to talk only | Releasing always inserts. |
+All shortcuts live under **Settings → Shortcuts**. Click a field, then press the key or combination you want; it shows up as key caps. Press **Esc** to stop recording without changing anything, and use ↺ to reset a field (or **Reset all**).
 
-Command mode uses the dictation key + Shift. With a custom chord that already includes Shift, it uses the first free modifier, and Settings shows the exact keys. Pressing another key while holding the trigger cancels, so Fn+arrow and similar shortcuts keep working.
+| Action | Default | Notes |
+|---|---|---|
+| Push to talk (hold) | `fn 🌐` | Hold while speaking, release to insert. |
+| Hands-free (toggle) | double-tap push-to-talk | You can also record a dedicated key. Press it once to start and again to insert. |
+| Command mode (hold) | `fn 🌐` + `⇧` | Select text, hold the shortcut, and say an edit. If you start with push-to-talk and then add ⇧, it switches to command mode. |
+| Cancel | `Esc` | Works even while you're holding fn. |
+
+You can record:
+
+- fn/Globe on its own
+- a single modifier, which matches only that side (Right ⌥, Right ⌘, Left ⌃…)
+- a modifier combo, which matches either side (⌃ ⌥)
+- modifiers plus a key (⌥ Space, ⌃⌥ D, F13…)
+
+The Settings screen warns you when two actions share keys, when a combo is a macOS shortcut (⌘Space for Spotlight, ⌃Space for input sources, ⌘⇧4 for screenshots…), or when a key is likely to fire by accident (a letter with no modifier, or Left ⌘ alone).
+
+The push-to-talk behaviour picker offers:
+
+- **Hold to talk · double-tap for hands-free** (the default; a single quick tap is ignored)
+- **Press to start · press again to stop**
+- **Hold to talk only**
+
+Pressing any other key while you hold a shortcut cancels it, so shortcuts like fn+arrow keep working.
 
 ## Privacy
 

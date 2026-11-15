@@ -17,31 +17,27 @@ extension ModifierChord {
     }
 }
 
-/// Watches the keyboard globally and reports trigger presses/releases.
+/// Watches the keyboard globally and reports shortcut events from the user's recorded bindings.
 /// Prefers a listen-only CGEventTap (needs Input Monitoring) and falls back to NSEvent monitors.
 @MainActor
 final class HotkeyMonitor {
     var settingsProvider: () -> AppSettings = { AppSettings() }
-    var onTriggerDown: ((_ commandModifierHeld: Bool) -> Void)?
-    var onTriggerUp: (() -> Void)?
-    var onEscape: (() -> Void)?
-    var onOtherKey: (() -> Void)?
-    var onCommandModifierChanged: ((Bool) -> Void)?
+    var onEvent: ((ShortcutEvent) -> Void)?
     var onTapStatusChanged: ((Bool) -> Void)?
+    /// While true (the Settings recorder is capturing keys) nothing is reported.
+    var isPaused = false {
+        didSet { if isPaused { matcher.reset() } }
+    }
 
     private(set) var isUsingEventTap = false
     private var tap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var fallbackMonitors: [Any] = []
     private var retryTimer: Timer?
-    private var triggerDown = false
-
-    // Device-dependent modifier bits (IOKit NX_DEVICE*KEYMASK).
-    private static let rightCommandBit: UInt64 = 0x10
-    private static let rightOptionBit: UInt64 = 0x40
-    private static let modifierKeyCodes: Set<UInt16> = [54, 55, 56, 57, 58, 59, 60, 61, 62, 63]
+    private var matcher = ShortcutMatcher(bindings: .defaults)
 
     func start() {
+        syncBindings()
         if !installTap() {
             installFallbackMonitors()
             retryTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
@@ -62,8 +58,17 @@ final class HotkeyMonitor {
         setTapActive(false)
     }
 
-    /// Forget a held trigger (e.g. after settings change).
-    func resetTriggerState() { triggerDown = false }
+    /// Reloads bindings and forgets any held shortcut (call after settings change).
+    func resetTriggerState() {
+        syncBindings()
+        matcher.reset()
+    }
+
+    private func syncBindings() {
+        let settings = settingsProvider()
+        matcher.bindings = settings.shortcuts
+        matcher.commandEnabled = settings.commandModeEnabled
+    }
 
     private func installTap() -> Bool {
         guard tap == nil else { return true }
@@ -122,57 +127,17 @@ final class HotkeyMonitor {
     }
 
     fileprivate func handle(type: CGEventType, keyCode: UInt16, flags: CGEventFlags, isRepeat: Bool) {
-        let settings = settingsProvider()
-        let extra = CommandModifier.extra(for: settings.triggerKey, chord: settings.shortcutModifiers)
-        let chord = ModifierChord(cgFlags: flags)
-        let commandHeld = settings.commandModeEnabled && chord.contains(extra)
-        let baseChord = settings.commandModeEnabled ? chord.subtracting(extra) : chord
-
+        guard !isPaused else { return }
+        syncBindings()
+        let pressed = ModifierKeys(eventFlags: flags.rawValue)
+        let events: [ShortcutEvent]
         switch type {
-        case .keyDown:
-            if keyCode == UInt16(kVK_Escape) { onEscape?(); return }
-            guard !isRepeat else { return }
-            if settings.triggerKey == .customShortcut, settings.shortcutKeyCode != AppSettings.modifiersOnlyKeyCode,
-               keyCode == settings.shortcutKeyCode, baseChord.matchesExactly(settings.shortcutModifiers) {
-                if !triggerDown { triggerDown = true; onTriggerDown?(commandHeld) }
-                return
-            }
-            if !Self.modifierKeyCodes.contains(keyCode) { onOtherKey?() }
-        case .keyUp:
-            if settings.triggerKey == .customShortcut, settings.shortcutKeyCode != AppSettings.modifiersOnlyKeyCode,
-               keyCode == settings.shortcutKeyCode, triggerDown {
-                triggerDown = false
-                onTriggerUp?()
-            }
-        case .flagsChanged:
-            if triggerDown { onCommandModifierChanged?(commandHeld) }
-            let held: Bool
-            let otherModifiersClear: Bool
-            switch settings.triggerKey {
-            case .fn:
-                held = flags.contains(.maskSecondaryFn)
-                otherModifiersClear = baseChord.isEmpty
-            case .rightOption:
-                held = flags.rawValue & Self.rightOptionBit != 0
-                otherModifiersClear = baseChord.subtracting(.option).isEmpty
-            case .rightCommand:
-                held = flags.rawValue & Self.rightCommandBit != 0
-                otherModifiersClear = baseChord.subtracting(.command).isEmpty
-            case .customShortcut:
-                guard settings.shortcutKeyCode == AppSettings.modifiersOnlyKeyCode else { return }
-                held = baseChord.matchesExactly(settings.shortcutModifiers)
-                otherModifiersClear = true
-            }
-            if held, !triggerDown, otherModifiersClear {
-                triggerDown = true
-                onTriggerDown?(commandHeld)
-            } else if !held, triggerDown {
-                triggerDown = false
-                onTriggerUp?()
-            }
-        default:
-            break
+        case .keyDown: events = matcher.keyDown(keyCode, pressed: pressed, isRepeat: isRepeat)
+        case .keyUp: events = matcher.keyUp(keyCode)
+        case .flagsChanged: events = matcher.flagsChanged(pressed)
+        default: events = []
         }
+        events.forEach { onEvent?($0) }
     }
 }
 

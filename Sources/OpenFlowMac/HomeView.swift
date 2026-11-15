@@ -22,7 +22,7 @@ struct HomeView: View {
                     .font(.callout).foregroundStyle(.secondary)
 
                 if needsAttention { attentionBanner }
-                if model.settings.triggerKey == .fn && !globeOK { globeBanner }
+                if model.settings.shortcuts.pushToTalk.modifiers.contains(.fn) && !globeOK { globeBanner }
                 permissionGrid
                 signingNote
             }
@@ -47,7 +47,10 @@ struct HomeView: View {
             if s.commandModeEnabled {
                 row("wand.and.stars", "Select text, hold **\(ShortcutText.commandChord(s))** and say an edit (“make this more formal”)")
             }
-            row("escape", "**Esc** cancels")
+            if let handsFree = ShortcutText.handsFree(s) {
+                row("lock.open", "Press **\(handsFree)** to start hands-free, press it again to insert")
+            }
+            row("escape", "**\(ShortcutText.cancel(s))** cancels")
         }
         .padding(14)
         .frame(maxWidth: 560, alignment: .leading)
@@ -75,7 +78,10 @@ struct HomeView: View {
                 .font(.callout)
             HStack {
                 Button("Open Keyboard Settings") { SystemPermission.openKeyboardSettings() }
-                Button("Use Right Option instead") { model.settings.triggerKey = .rightOption }
+                Button("Use Right Option instead") {
+                    model.settings.shortcuts.pushToTalk = KeyShortcut(modifiers: .rightOption)
+                    model.settings.shortcuts.command = KeyShortcut(modifiers: [.rightOption, .rightShift])
+                }
                 Button("Re-check") { model.permissionRevision += 1 }
             }
         }

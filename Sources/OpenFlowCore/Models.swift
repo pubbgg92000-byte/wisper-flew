@@ -140,10 +140,13 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var shortcutMode = ShortcutMode.smart
     public static let modifiersOnlyKeyCode: UInt16 = .max
 
+    /// Legacy single-trigger fields (pre-0.11); kept so old settings files migrate. Use `shortcuts`.
     public var triggerKey = TriggerKey.fn
     public var shortcutKeyCode: UInt16 = 49
     public var shortcutModifiers = ShortcutModifiers.controlOption
-    /// Hold the trigger plus the command-mode modifier to edit selected text by voice.
+    /// Recorded shortcuts for push-to-talk, hands-free, command mode and cancel.
+    public var shortcuts = ShortcutBindings.defaults
+    /// Hold the command shortcut to edit selected text by voice.
     public var commandModeEnabled = true
     public var automaticPaste = true
     public var restoreClipboard = true
@@ -192,7 +195,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case localeIdentifier, shortcutMode, triggerKey, shortcutKeyCode, shortcutModifiers, commandModeEnabled,
+        case localeIdentifier, shortcutMode, triggerKey, shortcuts, shortcutKeyCode, shortcutModifiers, commandModeEnabled,
              cleanupEnabled, cleanupLevel, automaticPaste, restoreClipboard, soundEnabled, launchAtLogin,
              historyLimit, dictionary, snippets, provider, groqTranscriptionModel, groqCleanupModel,
              openAITranscriptionModel, openAICleanupModel, contextAwareness, useSelectedTextAsContext,
@@ -208,6 +211,8 @@ public struct AppSettings: Codable, Sendable, Equatable {
         shortcutKeyCode = try values.decodeIfPresent(UInt16.self, forKey: .shortcutKeyCode) ?? 49
         shortcutModifiers = try values.decodeIfPresent(ShortcutModifiers.self, forKey: .shortcutModifiers) ?? .controlOption
         commandModeEnabled = try values.decodeIfPresent(Bool.self, forKey: .commandModeEnabled) ?? true
+        shortcuts = try values.decodeIfPresent(ShortcutBindings.self, forKey: .shortcuts)
+            ?? ShortcutBindings.migrated(trigger: triggerKey, chord: shortcutModifiers, keyCode: shortcutKeyCode)
         if let level = try values.decodeIfPresent(CleanupLevel.self, forKey: .cleanupLevel) {
             cleanupLevel = level
         } else {
@@ -236,6 +241,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         try c.encode(localeIdentifier, forKey: .localeIdentifier)
         try c.encode(shortcutMode, forKey: .shortcutMode)
         try c.encode(triggerKey, forKey: .triggerKey)
+        try c.encode(shortcuts, forKey: .shortcuts)
         try c.encode(shortcutKeyCode, forKey: .shortcutKeyCode)
         try c.encode(shortcutModifiers, forKey: .shortcutModifiers)
         try c.encode(commandModeEnabled, forKey: .commandModeEnabled)

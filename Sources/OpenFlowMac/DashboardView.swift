@@ -94,43 +94,7 @@ struct DashboardView: View {
 
     private var settings: some View {
         Form {
-            Section("Shortcut") {
-                Picker("Dictation key", selection: $model.settings.triggerKey) {
-                    Text("Fn / Globe 🌐").tag(TriggerKey.fn)
-                    Text("Right Option ⌥").tag(TriggerKey.rightOption)
-                    Text("Right Command ⌘").tag(TriggerKey.rightCommand)
-                    Text("Custom shortcut…").tag(TriggerKey.customShortcut)
-                }
-                if model.settings.triggerKey == .customShortcut {
-                    Picker("Modifiers", selection: $model.settings.shortcutModifiers) {
-                        Text("Control + Option").tag(ShortcutModifiers.controlOption)
-                        Text("Command + Option").tag(ShortcutModifiers.commandOption)
-                        Text("Command + Shift").tag(ShortcutModifiers.commandShift)
-                        Text("Control + Shift").tag(ShortcutModifiers.controlShift)
-                        Text("Option + Shift").tag(ShortcutModifiers.optionShift)
-                    }
-                    Picker("Key", selection: $model.settings.shortcutKeyCode) {
-                        Text("None — just the modifiers").tag(AppSettings.modifiersOnlyKeyCode)
-                        Text("Space").tag(UInt16(49))
-                        Text("D").tag(UInt16(2))
-                        Text("R").tag(UInt16(15))
-                        Text("F").tag(UInt16(3))
-                        Text("Return").tag(UInt16(36))
-                    }
-                }
-                if model.settings.triggerKey == .fn {
-                    Text("Tip: in System Settings → Keyboard, set “Press 🌐 key to” → “Do Nothing” so macOS doesn’t also open emoji or its own dictation.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
-                Picker("Behavior", selection: $model.settings.shortcutMode) {
-                    Text("Hold to talk · double-tap for hands-free (recommended)").tag(ShortcutMode.smart)
-                    Text("Press to start · press again to stop").tag(ShortcutMode.toggle)
-                    Text("Hold to talk only").tag(ShortcutMode.pushToTalk)
-                }
-                Text(ShortcutText.behaviorExplanation(model.settings))
-                    .font(.footnote).foregroundStyle(.secondary)
-                Toggle("Command mode (\(ShortcutText.commandChord(model.settings)) edits selected text)", isOn: $model.settings.commandModeEnabled)
-            }
+            ShortcutSettingsSection(model: model)
             Section("Dictation") {
                 Picker("Language", selection: $model.settings.localeIdentifier) {
                     Text("Auto-detect (cloud only)").tag(AppSettings.autoLanguage)
@@ -166,31 +130,21 @@ struct DashboardView: View {
 }
 
 enum ShortcutText {
-    static let keyNames: [UInt16: String] = [49: "Space", 2: "D", 15: "R", 3: "F", 9: "V", 8: "C", 36: "Return"]
-    static let modifierNames: [ShortcutModifiers: String] = [.commandOption: "⌘⌥", .controlOption: "⌃⌥", .commandShift: "⌘⇧", .controlShift: "⌃⇧", .optionShift: "⌥⇧"]
+    static func trigger(_ settings: AppSettings) -> String { settings.shortcuts.pushToTalk.displayString }
 
-    static func trigger(_ settings: AppSettings) -> String {
-        switch settings.triggerKey {
-        case .fn: return "Fn"
-        case .rightOption: return "Right ⌥"
-        case .rightCommand: return "Right ⌘"
-        case .customShortcut:
-            let modifiers = modifierNames[settings.shortcutModifiers] ?? "⌃⌥"
-            return settings.shortcutKeyCode == AppSettings.modifiersOnlyKeyCode ? modifiers : "\(modifiers) \(keyNames[settings.shortcutKeyCode] ?? "Key")"
-        }
-    }
+    static func commandChord(_ settings: AppSettings) -> String { settings.shortcuts.command.displayString }
 
-    static func commandChord(_ settings: AppSettings) -> String {
-        let extra = CommandModifier.extra(for: settings.triggerKey, chord: settings.shortcutModifiers)
-        return "\(trigger(settings)) + \(CommandModifier.name(extra))"
-    }
+    static func handsFree(_ settings: AppSettings) -> String? { settings.shortcuts.handsFree?.displayString }
+
+    static func cancel(_ settings: AppSettings) -> String { settings.shortcuts.cancel.displayString }
 
     static func behaviorExplanation(_ settings: AppSettings) -> String {
         let key = trigger(settings)
+        let cancel = cancel(settings)
         switch settings.shortcutMode {
-        case .smart: return "Hold \(key) while you speak and let go to insert. Double-tap \(key) to keep listening hands-free, then press \(key) once more to finish. Esc cancels."
-        case .toggle: return "Press \(key) once to start and once more to insert. Esc cancels."
-        case .pushToTalk: return "Hold \(key) while you speak; letting go always inserts. Esc cancels."
+        case .smart: return "Hold \(key) while you speak and let go to insert. Double-tap \(key) to keep listening hands-free, then press \(key) once more to finish. \(cancel) cancels."
+        case .toggle: return "Press \(key) once to start and once more to insert. \(cancel) cancels."
+        case .pushToTalk: return "Hold \(key) while you speak; letting go always inserts. \(cancel) cancels."
         }
     }
 }

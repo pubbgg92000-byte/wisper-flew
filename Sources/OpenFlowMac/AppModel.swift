@@ -35,6 +35,8 @@ final class AppModel: ObservableObject {
     var onStartStop: (() -> Void)?
     var onCancel: (() -> Void)?
     var requestDashboard: (() -> Void)?
+    /// Called when a Settings shortcut recorder starts/stops capturing, so global shortcuts pause.
+    var onShortcutRecording: ((Bool) -> Void)?
 
     private let settingsURL: URL
     private let historyStore: HistoryStore
@@ -59,6 +61,7 @@ final class AppModel: ObservableObject {
         if migrateShortcut {
             loaded.shortcutMode = .smart
             loaded.triggerKey = .fn
+            loaded.shortcuts = .defaults
             UserDefaults.standard.set(true, forKey: "didAdoptFnHoldShortcut")
         }
         settings = loaded

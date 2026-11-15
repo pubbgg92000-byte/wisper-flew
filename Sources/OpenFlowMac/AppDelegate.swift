@@ -24,6 +24,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.onStartStop = { [weak self] in self?.controller.toggleFromUI() }
         model.onCancel = { [weak self] in self?.controller.cancelFromUI() }
         model.requestDashboard = { [weak self] in self?.showDashboard() }
+        model.onShortcutRecording = { [weak self] recording in self?.hotkeys.isPaused = recording }
         model.onSettingsChanged = { [weak self] in self?.settingsChanged() }
         lastSettings = model.settings
         controller.onPhaseChange = { [weak self] _ in self?.refreshMenu() }
@@ -47,11 +48,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func startHotkeys() {
         hotkeys.settingsProvider = { [weak self] in self?.model.settings ?? AppSettings() }
-        hotkeys.onTriggerDown = { [weak self] command in self?.controller.triggerDown(commandModifierHeld: command) }
-        hotkeys.onTriggerUp = { [weak self] in self?.controller.triggerUp() }
-        hotkeys.onEscape = { [weak self] in self?.controller.escape() }
-        hotkeys.onOtherKey = { [weak self] in self?.controller.otherKeyPressed() }
-        hotkeys.onCommandModifierChanged = { [weak self] held in self?.controller.commandModifierChanged(held) }
+        hotkeys.onEvent = { [weak self] event in
+            guard let self else { return }
+            switch event {
+            case .holdDown(let command): self.controller.triggerDown(commandModifierHeld: command)
+            case .holdUp: self.controller.triggerUp()
+            case .commandUpgrade: self.controller.commandModifierChanged(true)
+            case .holdAborted: self.controller.otherKeyPressed()
+            case .handsFreeToggle: self.controller.handsFreeToggle()
+            case .cancel: self.controller.escape()
+            case .otherKey: self.controller.otherKeyPressed()
+            }
+        }
         hotkeys.onTapStatusChanged = { [weak self] active in self?.model.shortcutListenerActive = active }
         hotkeys.start()
         model.shortcutListenerActive = hotkeys.isUsingEventTap
@@ -60,8 +68,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func settingsChanged() {
         let old = lastSettings
         lastSettings = model.settings
-        if old?.triggerKey != model.settings.triggerKey || old?.shortcutModifiers != model.settings.shortcutModifiers
-            || old?.shortcutKeyCode != model.settings.shortcutKeyCode || old?.shortcutMode != model.settings.shortcutMode {
+        if old?.shortcuts != model.settings.shortcuts || old?.commandModeEnabled != model.settings.commandModeEnabled
+            || old?.shortcutMode != model.settings.shortcutMode {
             hotkeys.resetTriggerState()
             controller.resetShortcutState()
         }
