@@ -22,6 +22,7 @@ struct HomeView: View {
                     .font(.callout).foregroundStyle(.secondary)
 
                 if needsAttention { attentionBanner }
+                if model.settings.triggerKey == .fn && !globeOK { globeBanner }
                 permissionGrid
                 signingNote
             }
@@ -59,6 +60,28 @@ struct HomeView: View {
 
     private var needsAttention: Bool {
         !model.accessibilityTrusted || !model.inputMonitoringGranted || !model.microphoneGranted || model.permissionWarning != nil
+    }
+
+    private var globeOK: Bool {
+        _ = model.permissionRevision
+        return SystemPermission.globeKeyDoesNothing
+    }
+
+    private var globeBanner: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Set the 🌐 Globe key to “Do Nothing”", systemImage: "globe")
+                .font(.headline).foregroundStyle(.orange)
+            Text("macOS currently also uses Fn/🌐 for emoji, input sources or its own dictation. In System Settings → Keyboard, set “Press 🌐 key to” → “Do Nothing”, or pick Right Option as the dictation key in Settings.")
+                .font(.callout)
+            HStack {
+                Button("Open Keyboard Settings") { SystemPermission.openKeyboardSettings() }
+                Button("Use Right Option instead") { model.settings.triggerKey = .rightOption }
+                Button("Re-check") { model.permissionRevision += 1 }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: 640, alignment: .leading)
+        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
     }
 
     private var attentionBanner: some View {

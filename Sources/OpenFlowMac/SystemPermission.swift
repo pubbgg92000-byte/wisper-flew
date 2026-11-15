@@ -41,6 +41,19 @@ enum SystemPermission {
         SFSpeechRecognizer.requestAuthorization { _ in completion() }
     }
 
+    /// True when System Settings → Keyboard → "Press 🌐 key to" is "Do Nothing", so holding Fn
+    /// doesn't also trigger emoji, input switching or Apple Dictation.
+    static var globeKeyDoesNothing: Bool {
+        let value = CFPreferencesCopyAppValue("AppleFnUsageType" as CFString, "com.apple.HIToolbox" as CFString)
+        return (value as? Int) == 0
+    }
+
+    static func openKeyboardSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
     static func openAccessibilitySettings() { open("Privacy_Accessibility") }
     static func openInputMonitoringSettings() { open("Privacy_ListenEvent") }
     static func openMicrophoneSettings() { open("Privacy_Microphone") }

@@ -53,7 +53,16 @@ final class AppModel: ObservableObject {
             loaded.shortcutMode = .smart
             UserDefaults.standard.set(true, forKey: "didAdoptSmartShortcut")
         }
+        // One-time move to the Wispr-style default: hold Fn to talk, double-tap to lock.
+        // Hold-to-talk still works exactly like the old push-to-talk mode.
+        let migrateShortcut = !UserDefaults.standard.bool(forKey: "didAdoptFnHoldShortcut")
+        if migrateShortcut {
+            loaded.shortcutMode = .smart
+            loaded.triggerKey = .fn
+            UserDefaults.standard.set(true, forKey: "didAdoptFnHoldShortcut")
+        }
         settings = loaded
+        if migrateShortcut { saveSettings() }
         refreshKeys()
         refreshPermissions()
         Task { await reloadHistory() }
