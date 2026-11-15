@@ -13,12 +13,15 @@ let package = Package(
         .executableTarget(
             name: "OpenFlowMac",
             dependencies: ["OpenFlowCore"],
+            // AppKit/AVFoundation callbacks are bridged manually onto the main actor.
+            swiftSettings: [.swiftLanguageMode(.v5)],
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("Speech"),
                 .linkedFramework("ApplicationServices"),
-                .linkedFramework("ServiceManagement")
+                .linkedFramework("ServiceManagement"),
+                .linkedFramework("Security")
             ]
         ),
         .testTarget(name: "OpenFlowCoreTests", dependencies: ["OpenFlowCore"])
