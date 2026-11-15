@@ -1,0 +1,24 @@
+{
+    "configurations": [
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:Wisper_flew}",
+            "name": "Debug OpenFlow",
+            "target": "OpenFlow",
+            "configuration": "debug",
+            "preLaunchTask": "swift: Build Debug OpenFlow"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:Wisper_flew}",
+            "name": "Release OpenFlow",
+            "target": "OpenFlow",
+            "configuration": "release",
+            "preLaunchTask": "swift: Build Release OpenFlow"
+        }
+    ]
+}
