@@ -57,6 +57,18 @@ enum SystemPermission {
     static func openAccessibilitySettings() { open("Privacy_Accessibility") }
     static func openInputMonitoringSettings() { open("Privacy_ListenEvent") }
     static func openMicrophoneSettings() { open("Privacy_Microphone") }
+
+    /// Sound settings, where a missing microphone is plugged in or chosen. Does not touch privacy grants.
+    static func openSoundInputSettings() {
+        let candidates = [
+            "x-apple.systempreferences:com.apple.Sound-Settings.extension",
+            "x-apple.systempreferences:com.apple.preference.sound"
+        ]
+        for string in candidates {
+            guard let url = URL(string: string) else { continue }
+            if NSWorkspace.shared.open(url) { return }
+        }
+    }
     static func openSpeechSettings() { open("Privacy_SpeechRecognition") }
 
     private static func open(_ anchor: String) {

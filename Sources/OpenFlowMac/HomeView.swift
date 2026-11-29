@@ -11,11 +11,32 @@ struct HomeView: View {
                 Image(systemName: model.isRecording ? "waveform.circle.fill" : "waveform.circle")
                     .font(.system(size: 60))
                     .foregroundStyle(model.isRecording ? Color.red : Color.accentColor)
-                    .accessibilityLabel(model.isRecording ? "Recording" : "Ready")
-                Text(model.isRecording ? "Listening…" : "OpenFlow is ready").font(.largeTitle.bold())
+                    .accessibilityLabel(model.activityLabel)
+                Text(model.activityLabel).font(.largeTitle.bold())
+                if !model.elapsedText.isEmpty {
+                    Text(model.elapsedText)
+                        .font(.title3.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel("Elapsed \(model.elapsedText)")
+                }
                 Text(model.stateText).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                Button(model.isRecording ? "Stop Dictation" : "Start Dictation") { model.onStartStop?() }
+                if microphoneMissing {
+                    if model.stateText != DictationMicrophoneGate.missingStatusMessage {
+                        Text(DictationMicrophoneGate.missingStatusMessage)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 520)
+                    }
+                    Button("Open Sound Settings") { SystemPermission.openSoundInputSettings() }
+                        .help("Plug in a microphone or choose an input")
+                }
+                Button(model.isRecording ? "Stop Dictation" : (model.isBusy ? "Working…" : "Start Dictation")) { model.onStartStop?() }
+                    .disabled(model.isBusy && !model.isRecording)
                     .buttonStyle(.borderedProminent).controlSize(.large)
+                if model.hasFailedTake && !model.isBusy {
+                    Button("Retry Last Take") { model.onRetry?() }
+                }
 
                 howTo
                 Label(model.engineSummary, systemImage: model.effectiveProvider == .appleOnDevice ? "lock.laptopcomputer" : "cloud")
@@ -59,6 +80,10 @@ struct HomeView: View {
 
     private func row(_ symbol: String, _ text: LocalizedStringKey) -> some View {
         Label { Text(text) } icon: { Image(systemName: symbol).frame(width: 20) }
+    }
+
+    private var microphoneMissing: Bool {
+        model.inputDevicesReady && !DictationMicrophoneGate.evaluate(connectedInputCount: model.connectedInputCount).canRecord
     }
 
     private var needsAttention: Bool {

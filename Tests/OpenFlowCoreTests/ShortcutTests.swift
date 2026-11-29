@@ -99,6 +99,22 @@ final class ShortcutTests: XCTestCase {
         XCTAssertEqual(m.keyDown(47, pressed: .leftCommand, isRepeat: false), [.cancel])
     }
 
+    func testControlCommandAndControlShiftStillStop() {
+        let bindings = ShortcutBindings(
+            pushToTalk: KeyShortcut(modifiers: [.leftControl, .leftCommand]),
+            handsFree: KeyShortcut(modifiers: [.leftControl, .leftShift]),
+            command: KeyShortcut(modifiers: [.rightOption, .rightShift]),
+            cancel: .escape
+        )
+        var m = ShortcutMatcher(bindings: bindings)
+        XCTAssertEqual(m.flagsChanged([.leftControl, .leftCommand]), [.holdDown(command: false)])
+        XCTAssertEqual(m.flagsChanged([]), [.holdUp])
+        XCTAssertEqual(m.flagsChanged([.leftControl, .leftShift]), [.handsFreeToggle])
+        XCTAssertEqual(m.flagsChanged([.leftControl]), [])
+        XCTAssertEqual(m.flagsChanged([.leftControl, .leftShift]), [.handsFreeToggle], "Pressing the hands-free chord again is a new edge")
+        XCTAssertEqual(m.keyDown(KeyCodes.escape, pressed: [.leftControl, .leftShift], isRepeat: false), [.cancel])
+    }
+
     func testMatcherHandsFreeSupersedesHeldModifier() {
         let bindings = ShortcutBindings(pushToTalk: KeyShortcut(modifiers: .rightControl), handsFree: KeyShortcut(modifiers: [.rightControl, .rightOption]))
         var m = ShortcutMatcher(bindings: bindings)

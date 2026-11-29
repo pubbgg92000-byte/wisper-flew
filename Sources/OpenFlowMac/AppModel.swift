@@ -9,12 +9,26 @@ final class AppModel: ObservableObject {
         didSet {
             guard settings != oldValue else { return }
             saveSettings()
-            if settings.historyLimit != oldValue.historyLimit { Task { await reloadHistory() } }
+            if settings.historyLimit != oldValue.historyLimit { Task { await applyChangedHistoryLimit() } }
         }
     }
     @Published var history: [TranscriptEntry] = []
     @Published var stateText = "Ready"
     @Published var isRecording = false
+    /// True while recording or while a transcription is still in flight.
+    @Published var isBusy = false
+    /// What Home shows. Never "ready" while `isBusy` is true.
+    @Published var activityLabel = "OpenFlow is ready"
+    /// Listening time. Updates while recording and stays put after it stops.
+    @Published var elapsedText = ""
+    @Published var inputDevices: [MicrophoneChoice] = []
+    /// CoreAudio inputs. Zero means dictation should explain that no microphone is connected.
+    @Published var connectedInputCount = 0
+    /// False until the first device refresh, so Home doesn't flash a missing-mic warning.
+    @Published private(set) var inputDevicesReady = false
+    @Published var hasFailedTake = false
+    var onRetry: (() -> Void)?
+    var supportDirectory: URL { settingsURL.deletingLastPathComponent() }
     @Published var permissionRevision = 0
     @Published var launchAtLoginNote: String?
     @Published var permissionWarning: String?
@@ -43,7 +57,6 @@ final class AppModel: ObservableObject {
 
     init(appSupportURL: URL) {
         settingsURL = appSupportURL.appendingPathComponent("settings.json")
-        historyStore = HistoryStore(fileURL: appSupportURL.appendingPathComponent("history.json"), limit: 500)
         var loaded: AppSettings
         if let data = try? Data(contentsOf: settingsURL),
            let decoded = try? JSONDecoder().decode(AppSettings.self, from: data) {
@@ -64,6 +77,7 @@ final class AppModel: ObservableObject {
             loaded.shortcuts = .defaults
             UserDefaults.standard.set(true, forKey: "didAdoptFnHoldShortcut")
         }
+        historyStore = HistoryStore(fileURL: appSupportURL.appendingPathComponent("history.json"), limit: max(0, loaded.historyLimit))
         settings = loaded
         if migrateShortcut { saveSettings() }
         refreshKeys()
@@ -182,19 +196,50 @@ final class AppModel: ObservableObject {
     }
 
     func reloadHistory() async {
+        await historyStore.updateLimit(max(0, settings.historyLimit))
         let all = await historyStore.load()
         history = Array(all.prefix(max(0, settings.historyLimit)))
+    }
+
+    /// The stepper changed. Rewrite the file to the new cap; deleting a row does not do this.
+    func applyChangedHistoryLimit() async {
+        let kept: [TranscriptEntry]
+        if let trimmed = try? await historyStore.setLimit(max(0, settings.historyLimit), trim: true) {
+            kept = trimmed
+        } else {
+            kept = await historyStore.load()
+        }
+        history = Array(kept.prefix(max(0, settings.historyLimit)))
     }
 
     func clearHistory() async {
         try? await historyStore.clear()
         history = []
+        SessionDefaults.clearLastTranscript(.standard)
     }
 
     func deleteHistoryEntry(_ entry: TranscriptEntry) async {
-        let remaining = history.filter { $0.id != entry.id }
-        try? await historyStore.replace(with: remaining)
-        history = remaining
+        let remaining: [TranscriptEntry]
+        if let removed = try? await historyStore.remove(id: entry.id) {
+            remaining = removed
+        } else {
+            remaining = await historyStore.load()
+        }
+        history = Array(remaining.prefix(max(0, settings.historyLimit)))
+    }
+
+    func refreshInputDevices() {
+        inputDevices = AudioRecorder.availableInputs()
+        if let count = AudioRecorder.connectedInputCount() {
+            connectedInputCount = count
+        } else {
+            connectedInputCount = inputDevices.count
+        }
+        inputDevicesReady = true
+    }
+
+    func refreshFailedTake() {
+        hasFailedTake = FailedTakeStore.fileExists(in: supportDirectory)
     }
 
     func copy(_ text: String) {

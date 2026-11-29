@@ -41,7 +41,10 @@ public struct HotkeyStateMachine: Sendable {
             isRecording = true; isLocked = true
             return .start
         case .pushToTalk:
-            guard !isRecording else { return .none }
+            if isRecording {
+                reset()
+                return .stop
+            }
             isRecording = true; pressedAt = time
             return .start
         case .smart:
@@ -54,7 +57,12 @@ public struct HotkeyStateMachine: Sendable {
                 isLocked = true
                 return .lock
             }
-            if isRecording { return .none }
+            // A new press while already listening finishes the take. Returning `.none` here
+            // left hands-free and hold-to-talk sessions with no keyboard way to stop.
+            if isRecording {
+                reset()
+                return .stop
+            }
             isRecording = true
             pressedAt = time
             tapReleasedAt = nil

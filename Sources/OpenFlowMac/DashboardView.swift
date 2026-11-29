@@ -1,3 +1,4 @@
+import AVFoundation
 import SwiftUI
 import OpenFlowCore
 
@@ -96,6 +97,25 @@ struct DashboardView: View {
         Form {
             ShortcutSettingsSection(model: model)
             Section("Dictation") {
+                Picker("Microphone", selection: microphoneSelection) {
+                    Text("System default").tag("")
+                    ForEach(model.inputDevices) { device in
+                        Text(device.name).tag(device.id)
+                    }
+                }
+                .onAppear { model.refreshInputDevices() }
+                .onReceive(NotificationCenter.default.publisher(for: AVCaptureDevice.wasConnectedNotification)) { _ in
+                    model.refreshInputDevices()
+                }
+                .onReceive(NotificationCenter.default.publisher(for: AVCaptureDevice.wasDisconnectedNotification)) { _ in
+                    model.refreshInputDevices()
+                }
+                if model.inputDevicesReady, !DictationMicrophoneGate.evaluate(connectedInputCount: model.connectedInputCount).canRecord {
+                    Text(DictationMicrophoneGate.missingStatusMessage)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Button("Open Sound Settings") { SystemPermission.openSoundInputSettings() }
+                }
                 Picker("Language", selection: $model.settings.localeIdentifier) {
                     Text("Auto-detect (cloud only)").tag(AppSettings.autoLanguage)
                     ForEach(Self.commonLocales, id: \.identifier) { locale in
@@ -108,6 +128,8 @@ struct DashboardView: View {
                 Toggle("Paste automatically", isOn: $model.settings.automaticPaste)
                 Toggle("Restore my clipboard after pasting", isOn: $model.settings.restoreClipboard)
                     .disabled(!model.settings.automaticPaste)
+                Text("The transcript is always copied. Leave this off if you want it to stay on the clipboard so you can press ⌘V yourself.")
+                    .font(.footnote).foregroundStyle(.secondary)
                 Toggle("Play start and finish sounds", isOn: $model.settings.soundEnabled)
                 Toggle("Open when you log in", isOn: $model.settings.launchAtLogin)
                 if let note = model.launchAtLoginNote {
@@ -127,6 +149,19 @@ struct DashboardView: View {
     }
 
     static let commonLocales = ["en-US", "en-GB", "en-IN", "hi-IN", "te-IN", "ta-IN", "es-ES", "fr-FR", "de-DE", "it-IT", "pt-BR", "ja-JP", "ko-KR", "zh-CN"].map(Locale.init(identifier:))
+
+    /// Shows a saved device only when AVFoundation currently lists it.
+    private var microphoneSelection: Binding<String> {
+        Binding(
+            get: {
+                let stored = model.settings.inputDeviceUniqueID ?? ""
+                return model.inputDevices.contains(where: { $0.id == stored }) ? stored : ""
+            },
+            set: { newValue in
+                model.settings.inputDeviceUniqueID = newValue.isEmpty ? nil : newValue
+            }
+        )
+    }
 }
 
 enum ShortcutText {

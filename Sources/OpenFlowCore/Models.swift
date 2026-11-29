@@ -153,6 +153,8 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var soundEnabled = true
     public var launchAtLogin = true
     public var historyLimit = 100
+    /// AVCaptureDevice.uniqueID of the chosen microphone. Nil uses the system default.
+    public var inputDeviceUniqueID: String?
     public var dictionary: [DictionaryEntry] = []
     public var snippets: [Snippet] = []
 
@@ -197,7 +199,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
     enum CodingKeys: String, CodingKey {
         case localeIdentifier, shortcutMode, triggerKey, shortcuts, shortcutKeyCode, shortcutModifiers, commandModeEnabled,
              cleanupEnabled, cleanupLevel, automaticPaste, restoreClipboard, soundEnabled, launchAtLogin,
-             historyLimit, dictionary, snippets, provider, groqTranscriptionModel, groqCleanupModel,
+             historyLimit, inputDeviceUniqueID, dictionary, snippets, provider, groqTranscriptionModel, groqCleanupModel,
              openAITranscriptionModel, openAICleanupModel, contextAwareness, useSelectedTextAsContext,
              appleSpeechFallback
     }
@@ -224,6 +226,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         soundEnabled = try values.decodeIfPresent(Bool.self, forKey: .soundEnabled) ?? true
         launchAtLogin = try values.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? true
         historyLimit = try values.decodeIfPresent(Int.self, forKey: .historyLimit) ?? 100
+        inputDeviceUniqueID = try values.decodeIfPresent(String.self, forKey: .inputDeviceUniqueID)
         dictionary = try values.decodeIfPresent([DictionaryEntry].self, forKey: .dictionary) ?? []
         snippets = try values.decodeIfPresent([Snippet].self, forKey: .snippets) ?? []
         provider = try values.decodeIfPresent(AIProvider.self, forKey: .provider) ?? defaults.provider
@@ -251,6 +254,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         try c.encode(soundEnabled, forKey: .soundEnabled)
         try c.encode(launchAtLogin, forKey: .launchAtLogin)
         try c.encode(historyLimit, forKey: .historyLimit)
+        try c.encodeIfPresent(inputDeviceUniqueID, forKey: .inputDeviceUniqueID)
         try c.encode(dictionary, forKey: .dictionary)
         try c.encode(snippets, forKey: .snippets)
         try c.encode(provider, forKey: .provider)
@@ -266,11 +270,15 @@ public struct AppSettings: Codable, Sendable, Equatable {
 
 public actor HistoryStore {
     private let fileURL: URL
-    private let limit: Int
+    private var limit: Int
 
     public init(fileURL: URL, limit: Int = 100) {
         self.fileURL = fileURL
         self.limit = limit
+    }
+
+    public func updateLimit(_ limit: Int) {
+        self.limit = max(0, limit)
     }
 
     public func load() -> [TranscriptEntry] {
@@ -278,13 +286,30 @@ public actor HistoryStore {
         return (try? JSONDecoder().decode([TranscriptEntry].self, from: data)) ?? []
     }
 
+    /// Updates the retention cap. `trim` rewrites the file down to that cap; a plain delete must not.
+    public func setLimit(_ limit: Int, trim: Bool) throws -> [TranscriptEntry] {
+        self.limit = max(0, limit)
+        var entries = load()
+        if trim {
+            entries = Array(entries.prefix(self.limit))
+            try persist(entries)
+        }
+        return entries
+    }
+
     public func append(_ entry: TranscriptEntry) throws {
         var entries = load()
         entries.insert(entry, at: 0)
-        entries = Array(entries.prefix(limit))
-        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let data = try JSONEncoder().encode(entries)
-        try data.write(to: fileURL, options: .atomic)
+        entries = Array(entries.prefix(max(0, limit)))
+        try persist(entries)
+    }
+
+    /// Removes one entry from the full file. Entries outside the visible window stay on disk.
+    public func remove(id: UUID) throws -> [TranscriptEntry] {
+        var entries = load()
+        entries.removeAll { $0.id == id }
+        try persist(entries)
+        return entries
     }
 
     public func clear() throws {
@@ -294,8 +319,12 @@ public actor HistoryStore {
     }
 
     public func replace(with entries: [TranscriptEntry]) throws {
+        try persist(entries)
+    }
+
+    private func persist(_ entries: [TranscriptEntry]) throws {
         try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let data = try JSONEncoder().encode(Array(entries.prefix(limit)))
+        let data = try JSONEncoder().encode(entries)
         try data.write(to: fileURL, options: .atomic)
     }
 }

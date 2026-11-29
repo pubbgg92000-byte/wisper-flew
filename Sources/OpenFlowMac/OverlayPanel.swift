@@ -1,4 +1,5 @@
 import AppKit
+import OpenFlowCore
 import SwiftUI
 
 enum OverlayState: Equatable {
@@ -17,6 +18,7 @@ final class OverlayModel: ObservableObject {
     @Published var levels: [CGFloat] = Array(repeating: 0.04, count: OverlayModel.barCount)
     @Published var hint: String = "Esc to cancel"
     @Published var startedAt = Date()
+    @Published var frozenElapsed: TimeInterval?
 
     func push(_ level: Float) {
         var next = levels
@@ -32,13 +34,20 @@ final class OverlayModel: ObservableObject {
 
 struct OverlayView: View {
     @ObservedObject var model: OverlayModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
+        TimelineView(.periodic(from: model.startedAt, by: 0.5)) { _ in
+            pill
+        }
+    }
+
+    private var pill: some View {
         HStack(spacing: 10) {
             indicator
                 .frame(width: 18, height: 18)
             content
-            if let trailing { Text(trailing).font(.system(size: 11, weight: .medium)).foregroundStyle(.white.opacity(0.6)).lineLimit(1) }
+            if let trailing { Text(trailing).font(.system(size: 11, weight: .medium, design: .monospaced)).foregroundStyle(.white.opacity(0.6)).lineLimit(1) }
         }
         .padding(.horizontal, 14)
         .frame(height: 38)
@@ -59,7 +68,11 @@ struct OverlayView: View {
         case .command:
             Image(systemName: "wand.and.stars").font(.system(size: 12, weight: .bold)).foregroundStyle(.purple)
         case .processing:
-            ProgressView().controlSize(.small).tint(.white)
+            if reduceMotion {
+                Image(systemName: "ellipsis").foregroundStyle(.white)
+            } else {
+                ProgressView().controlSize(.small).tint(.white)
+            }
         case .success:
             Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
         case .error:
@@ -70,15 +83,21 @@ struct OverlayView: View {
     @ViewBuilder private var content: some View {
         switch model.state {
         case .listening, .locked, .command:
-            HStack(alignment: .center, spacing: 2.5) {
-                ForEach(Array(model.levels.enumerated()), id: \.offset) { _, level in
-                    Capsule()
-                        .fill(Color.white.opacity(0.9))
-                        .frame(width: 3, height: max(3, level * 22))
+            if reduceMotion {
+                Text(reduceMotionTitle)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white)
+            } else {
+                HStack(alignment: .center, spacing: 2.5) {
+                    ForEach(Array(model.levels.enumerated()), id: \.offset) { _, level in
+                        Capsule()
+                            .fill(Color.white.opacity(0.9))
+                            .frame(width: 3, height: max(3, level * 22))
+                    }
                 }
+                .frame(height: 24)
+                .animation(.linear(duration: 0.06), value: model.levels)
             }
-            .frame(height: 24)
-            .animation(.linear(duration: 0.06), value: model.levels)
         case .processing(let text), .success(let text), .error(let text):
             Text(text)
                 .font(.system(size: 13, weight: .semibold))
@@ -88,13 +107,27 @@ struct OverlayView: View {
         }
     }
 
-    private var trailing: String? {
+    private var reduceMotionTitle: String {
         switch model.state {
-        case .listening: return model.hint
-        case .locked: return "Hands-free · press again to finish"
-        case .command: return "Command · speak an edit"
-        default: return nil
+        case .locked: "Hands-free"
+        case .command: "Command"
+        default: "Listening"
         }
+    }
+
+    private var trailing: String? {
+        let clock = elapsedText
+        switch model.state {
+        case .listening: return "\(clock) · \(model.hint)"
+        case .locked: return "\(clock) · Hands-free"
+        case .command: return "\(clock) · Command"
+        case .processing, .success, .error: return clock
+        }
+    }
+
+    private var elapsedText: String {
+        if let frozen = model.frozenElapsed { return OverlayClock.format(frozen) }
+        return OverlayClock.format(Date().timeIntervalSince(model.startedAt))
     }
 
     private var borderColor: Color {
@@ -127,7 +160,11 @@ final class OverlayController {
 
     func show(_ state: OverlayState) {
         hideWork?.cancel(); hideWork = nil
-        if case .listening = state { model.resetLevels(); model.startedAt = Date() }
+        if isLive(state) {
+            model.resetLevels()
+            model.startedAt = Date()
+            model.frozenElapsed = nil
+        }
         model.state = state
         let panel = self.panel ?? makePanel()
         self.panel = panel
@@ -137,7 +174,17 @@ final class OverlayController {
 
     func update(_ state: OverlayState) {
         guard panel != nil else { show(state); return }
+        if isLive(model.state), !isLive(state), model.frozenElapsed == nil {
+            model.frozenElapsed = Date().timeIntervalSince(model.startedAt)
+        }
         model.state = state
+    }
+
+    private func isLive(_ state: OverlayState) -> Bool {
+        switch state {
+        case .listening, .locked, .command: true
+        default: false
+        }
     }
 
     func push(level: Float) { model.push(level) }
@@ -159,6 +206,7 @@ final class OverlayController {
         panel.backgroundColor = .clear
         panel.hasShadow = false
         panel.ignoresMouseEvents = true
+        panel.acceptsMouseMovedEvents = false
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         let host = NSHostingView(rootView: OverlayView(model: model))

@@ -90,6 +90,9 @@ public enum CleanupEngine {
                 return CleanupOutcome(text: localCleanup(trimmed, settings: settings), usedAI: false, fallbackReason: "Model output looked like an answer, not a rewrite")
             }
             text = protector.restore(text)
+            if let reason = MeaningGuard.unsupportedReason(text, raw: trimmed, dictionary: settings.dictionary) {
+                return CleanupOutcome(text: localCleanup(trimmed, settings: settings), usedAI: false, fallbackReason: "Model changed \(reason)")
+            }
             text = TextCleaner().applyDictionary(text, dictionary: settings.dictionary)
             return CleanupOutcome(text: text, usedAI: true)
         } catch {
