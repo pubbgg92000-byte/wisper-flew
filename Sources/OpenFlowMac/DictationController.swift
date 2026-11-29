@@ -20,9 +20,16 @@ final class DictationController {
     private var commandSelection: String?
     private var processingTask: Task<Void, Never>?
     private var feedbackWork: DispatchWorkItem?
+    private var tailWork: DispatchWorkItem?
+    /// App the user was typing in. OpenFlow itself is never the paste target.
+    private var targetPID: pid_t?
+    private var lastExternalPID: pid_t?
+    private var activationObserver: NSObjectProtocol?
 
     var onPhaseChange: ((Phase) -> Void)?
 
+    /// Keep the microphone open after the key is released so the last word is not cut off.
+    static let releaseTail: TimeInterval = 0.45
     /// Recordings shorter than this are treated as accidental taps.
     static let minimumDuration: TimeInterval = 0.35
     /// Peak sample level below this is treated as silence.
@@ -32,6 +39,16 @@ final class DictationController {
         self.model = model
         recorder.onLevel = { [weak self] level in
             MainActor.assumeIsolated { self?.overlay.push(level: level) }
+        }
+        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            MainActor.assumeIsolated {
+                guard let self,
+                      let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                      app.bundleIdentifier != Bundle.main.bundleIdentifier else { return }
+                self.lastExternalPID = app.processIdentifier
+            }
         }
     }
 
@@ -50,9 +67,12 @@ final class DictationController {
     }
 
     func escape() {
-        if phase == .processing {
+        if tailWork != nil || phase == .processing {
+            tailWork?.cancel()
+            tailWork = nil
             processingTask?.cancel()
             processingTask = nil
+            recorder.cancel()
             finishVisuals(state: .error("Cancelled"), status: "Cancelled")
             return
         }
@@ -155,6 +175,12 @@ final class DictationController {
             return
         }
         let settings = model.settings
+        if let front = NSWorkspace.shared.frontmostApplication, front.bundleIdentifier != Bundle.main.bundleIdentifier {
+            targetPID = front.processIdentifier
+            lastExternalPID = front.processIdentifier
+        } else {
+            targetPID = lastExternalPID
+        }
         commandMode = command && settings.commandModeEnabled
         let wantsSelection = commandMode || (settings.contextAwareness && settings.useSelectedTextAsContext)
         context = settings.contextAwareness || commandMode ? FrontmostContext.capture(includeSelection: wantsSelection) : nil
@@ -201,6 +227,20 @@ final class DictationController {
     private func stopAndProcess() {
         guard phase == .recording else { return }
         feedbackWork?.cancel(); feedbackWork = nil
+        phase = .processing
+        model.stateText = "Catching the last words…"
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.tailWork = nil
+                self.captureAndTranscribe()
+            }
+        }
+        tailWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.releaseTail, execute: work)
+    }
+
+    private func captureAndTranscribe() {
         let audio = recorder.stop()
         model.isRecording = false
         guard audio.duration >= Self.minimumDuration else {
@@ -337,12 +377,12 @@ final class DictationController {
             return
         }
         UserDefaults.standard.set(text, forKey: "lastTranscript")
-        let outcome = inserter.insert(text, autoPaste: settings.automaticPaste, restoreClipboard: settings.restoreClipboard)
+        let outcome = inserter.insert(text, autoPaste: settings.automaticPaste, restoreClipboard: settings.restoreClipboard, targetPID: targetPID)
         Task { await model.appendHistory(raw: raw, cleaned: text, appName: context?.appName, mode: mode, engine: engine) }
         if settings.soundEnabled { NSSound(named: "Pop")?.play() }
         switch outcome {
         case .pasted:
-            let base = mode == "command" ? "Replaced selection" : "Inserted text"
+            let base = mode == "command" ? "Replaced selection and copied it" : "Inserted text and copied it"
             finishVisuals(state: .success(mode == "command" ? "Edited" : "Inserted"), status: note.map { "\(base). \($0)" } ?? base, delay: 0.6)
         case .copiedOnly(let message):
             finishVisuals(state: .error("Copied — press ⌘V"), status: message, delay: 2.5)

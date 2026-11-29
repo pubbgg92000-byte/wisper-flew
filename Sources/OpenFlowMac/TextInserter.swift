@@ -57,29 +57,47 @@ final class TextInserter {
     }
 
     /// How long to wait for the target app to read the clipboard before restoring the old contents.
-    static let restoreDelay: TimeInterval = 0.8
+    static let restoreDelay: TimeInterval = 1.2
 
-    func insert(_ text: String, autoPaste: Bool, restoreClipboard: Bool) -> Outcome {
+    func insert(_ text: String, autoPaste: Bool, restoreClipboard: Bool, targetPID: pid_t? = nil) -> Outcome {
         let pasteboard = SystemPasteboard()
         guard autoPaste else {
             pasteboard.writeText(text)
             return .copiedOnly("Auto-paste is off — copied to the clipboard.")
         }
-        guard SystemPermission.canPostEvents else {
+        guard SystemPermission.accessibilityTrusted || SystemPermission.canPostEvents else {
             pasteboard.writeText(text)
             return .copiedOnly("Copied, but not pasted: allow OpenFlow under Privacy & Security → Accessibility, then press ⌘V.")
         }
-        if restoreClipboard {
-            pasteboard.markTransient = true
-            let transaction = ClipboardTransaction(pasteboard: pasteboard)
-            transaction.begin(text: text)
-            Self.postKeyCombo(CGKeyCode(kVK_ANSI_V))
-            DispatchQueue.main.asyncAfter(deadline: .now() + Self.restoreDelay) {
-                transaction.finish()
+        let pid = targetPID ?? Self.targetProcessID()
+        if let pid, let app = NSRunningApplication(processIdentifier: pid),
+           NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
+            NSApp.yieldActivation(to: app)
+            app.activate()
+        }
+        let canEditField = SystemPermission.accessibilityTrusted
+        let canPressPaste = SystemPermission.canPostEvents
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+            if canEditField, FrontmostContext.insertIntoFocusedField(text) {
+                pasteboard.writeText(text)
+                return
             }
-        } else {
-            pasteboard.writeText(text)
-            Self.postKeyCombo(CGKeyCode(kVK_ANSI_V))
+            guard canPressPaste else {
+                pasteboard.writeText(text)
+                return
+            }
+            if restoreClipboard {
+                let transaction = ClipboardTransaction(pasteboard: pasteboard)
+                transaction.begin(text: text)
+                Self.postKeyCombo(CGKeyCode(kVK_ANSI_V))
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.restoreDelay) {
+                    transaction.finish()
+                    pasteboard.writeText(text)
+                }
+            } else {
+                pasteboard.writeText(text)
+                Self.postKeyCombo(CGKeyCode(kVK_ANSI_V))
+            }
         }
         return .pasted
     }
@@ -104,15 +122,22 @@ final class TextInserter {
         return text
     }
 
+    static func targetProcessID() -> pid_t? {
+        guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
+        if app.bundleIdentifier == Bundle.main.bundleIdentifier { return nil }
+        return app.processIdentifier
+    }
+
     static func postKeyCombo(_ key: CGKeyCode, flags: CGEventFlags = .maskCommand) {
+        // Post a normal Command shortcut. Sending it only to a process id is ignored by
+        // browsers and Electron apps, so the text never appears even though we report success.
         let source = CGEventSource(stateID: .combinedSessionState)
-        // Ignore physically held modifiers (e.g. Fn/Shift still down from the shortcut).
-        source?.setLocalEventsFilterDuringSuppressionState([.permitLocalMouseEvents, .permitSystemDefinedEvents], state: .eventSuppressionStateSuppressionInterval)
-        let down = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: true)
-        let up = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: false)
-        down?.flags = flags
-        up?.flags = flags
-        down?.post(tap: .cghidEventTap)
-        up?.post(tap: .cghidEventTap)
+        source?.localEventsSuppressionInterval = 0
+        guard let down = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: false) else { return }
+        down.flags = flags
+        up.flags = flags
+        down.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
     }
 }

@@ -30,6 +30,7 @@ final class AudioRecorder: @unchecked Sendable {
 
     private var engine: AVAudioEngine?
     private let target = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: Double(AudioRecorder.sampleRate), channels: 1, interleaved: true)!
+    private var converter: AVAudioConverter?
     private var samples: [Int16] = []
     private var peak: Float = 0
     private let lock = NSLock()
@@ -44,6 +45,7 @@ final class AudioRecorder: @unchecked Sendable {
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else { throw RecorderError.noInputDevice }
         guard let converter = AVAudioConverter(from: format, to: target) else { throw RecorderError.converterUnavailable }
+        self.converter = converter
         lock.withLock {
             samples = []
             samples.reserveCapacity(Self.sampleRate * 30)
@@ -58,7 +60,13 @@ final class AudioRecorder: @unchecked Sendable {
     }
 
     func stop() -> RecordedAudio {
-        stopEngine()
+        if let engine {
+            engine.inputNode.removeTap(onBus: 0)
+            if engine.isRunning { engine.stop() }
+            self.engine = nil
+        }
+        flushConverter()
+        converter = nil
         let (captured, peakValue) = lock.withLock { (samples, peak) }
         lock.withLock { samples = [] }
         return RecordedAudio(
@@ -78,6 +86,26 @@ final class AudioRecorder: @unchecked Sendable {
         engine.inputNode.removeTap(onBus: 0)
         if engine.isRunning { engine.stop() }
         self.engine = nil
+        converter = nil
+    }
+
+    /// Pull any samples the converter was still holding so the end of the utterance is not dropped.
+    private func flushConverter() {
+        guard let converter else { return }
+        let capacity = AVAudioFrameCount(target.sampleRate * 0.25)
+        guard let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return }
+        var error: NSError?
+        let status = converter.convert(to: output, error: &error) { _, inputStatus in
+            inputStatus.pointee = .endOfStream
+            return nil
+        }
+        guard status != .error, let data = output.int16ChannelData?[0] else { return }
+        let count = Int(output.frameLength)
+        guard count > 0 else { return }
+        lock.withLock {
+            guard samples.count < Int(Self.maxDuration) * Self.sampleRate else { return }
+            samples.append(contentsOf: UnsafeBufferPointer(start: data, count: count))
+        }
     }
 
     private func process(_ buffer: AVAudioPCMBuffer, converter: AVAudioConverter) {

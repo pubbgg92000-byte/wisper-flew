@@ -191,6 +191,34 @@ final class AppModel: ObservableObject {
         history = []
     }
 
+    /// Remembers wording fixes from a corrected transcript and applies them on later dictations.
+    @discardableResult
+    func trainCorrection(for entry: TranscriptEntry, corrected: String) async -> Int {
+        let written = corrected.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !written.isEmpty else { return 0 }
+        let learned = CorrectionLearner.corrections(heard: entry.rawText, corrected: written)
+            + CorrectionLearner.corrections(heard: entry.cleanedText, corrected: written)
+        var unique: [LearnedCorrection] = []
+        for item in learned where !unique.contains(where: { $0.spoken.caseInsensitiveCompare(item.spoken) == .orderedSame }) {
+            unique.append(item)
+        }
+        if !unique.isEmpty {
+            settings.dictionary = CorrectionLearner.merge(unique, into: settings.dictionary)
+        }
+        var items = history
+        if let index = items.firstIndex(where: { $0.id == entry.id }) {
+            let current = items[index]
+            items[index] = TranscriptEntry(
+                id: current.id, createdAt: current.createdAt, rawText: current.rawText, cleanedText: written,
+                appName: current.appName, mode: current.mode, engine: current.engine
+            )
+            try? await historyStore.replace(with: items)
+            history = items
+        }
+        stateText = unique.isEmpty ? "No wording change to learn" : "Learned \(unique.count) correction\(unique.count == 1 ? "" : "s"). They will auto-correct next time."
+        return unique.count
+    }
+
     func deleteHistoryEntry(_ entry: TranscriptEntry) async {
         let remaining = history.filter { $0.id != entry.id }
         try? await historyStore.replace(with: remaining)
