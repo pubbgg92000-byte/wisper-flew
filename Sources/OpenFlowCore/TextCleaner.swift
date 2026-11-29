@@ -100,7 +100,10 @@ public struct TextCleaner: Sendable {
     /// Replaces spoken forms with their preferred written forms (case-insensitive, whole words).
     public func applyDictionary(_ input: String, dictionary: [DictionaryEntry]) -> String {
         var value = input
-        for entry in dictionary where entry.isEnabled && !entry.spoken.isEmpty {
+        let entries = dictionary
+            .filter { $0.isEnabled && !$0.spoken.isEmpty }
+            .sorted { $0.spoken.count > $1.spoken.count }
+        for entry in entries {
             let escaped = NSRegularExpression.escapedPattern(for: entry.spoken)
             value = value.replacingOccurrences(of: "(?i)\\b\(escaped)\\b", with: NSRegularExpression.escapedTemplate(for: entry.replacement), options: .regularExpression)
         }

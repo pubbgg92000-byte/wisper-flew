@@ -55,5 +55,31 @@ final class TextCleanerTests: XCTestCase {
         let result = TextCleaner().clean("meet on Tuesday sorry Wednesday", dictionary: [], snippets: [])
         XCTAssertEqual(result, "Wednesday")
     }
+
+    func testLearnsOnlyTheWordsThatChanged() {
+        let learned = CorrectionLearner.corrections(
+            heard: "meet arvind tomorrow",
+            corrected: "meet Arvind M tomorrow"
+        )
+        XCTAssertEqual(learned, [LearnedCorrection(spoken: "arvind", written: "Arvind M")])
+    }
+
+    func testDoesNotLearnWhenTheTextIsAlreadyRight() {
+        XCTAssertEqual(
+            CorrectionLearner.corrections(heard: "ship the build", corrected: "ship the build"),
+            []
+        )
+        XCTAssertEqual(
+            CorrectionLearner.corrections(heard: "Hello", corrected: "hello"),
+            []
+        )
+    }
+
+    func testLearnedCorrectionAutoCorrectsTheNextTranscript() {
+        let learned = CorrectionLearner.corrections(heard: "open flow works", corrected: "OpenFlow works")
+        let dictionary = CorrectionLearner.merge(learned, into: [])
+        let result = TextCleaner().applyDictionary("open flow works today", dictionary: dictionary)
+        XCTAssertEqual(result, "OpenFlow works today")
+    }
 }
 
