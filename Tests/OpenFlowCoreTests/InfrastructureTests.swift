@@ -58,6 +58,14 @@ final class HotkeyStateMachineTests: XCTestCase {
         XCTAssertEqual(p.release(at: 0.1), .stop, "Push to talk never locks")
     }
 
+    func testPressAfterTheDoubleTapWindowStopsTheOpenTake() {
+        var m = HotkeyStateMachine(mode: .smart)
+        XCTAssertEqual(m.press(at: 0), .start)
+        XCTAssertEqual(m.release(at: 0.1), .scheduleTapCheck)
+        XCTAssertEqual(m.press(at: 2), .stop, "A later press must finish a take the tap timer did not clear")
+        XCTAssertFalse(m.isRecording)
+    }
+
     func testExternalStartIsStoppedByPress() {
         var m = HotkeyStateMachine(mode: .smart)
         m.startedExternally()
@@ -75,10 +83,16 @@ final class HotkeyStateMachineTests: XCTestCase {
 final class ClipboardTransactionTests: XCTestCase {
     final class MockPasteboard: PasteboardAccess {
         var changeCount = 0
+        var writeCount = 0
         var items: [PasteboardItemSnapshot] = []
         func snapshotItems() -> [PasteboardItemSnapshot] { items }
         func restoreItems(_ items: [PasteboardItemSnapshot]) -> Int { self.items = items; changeCount += 1; return changeCount }
-        func writeText(_ text: String) -> Int { items = [.init(representations: ["public.utf8-plain-text": Data(text.utf8)])]; changeCount += 1; return changeCount }
+        func writeText(_ text: String) -> Int {
+            writeCount += 1
+            items = [.init(representations: ["public.utf8-plain-text": Data(text.utf8)])]
+            changeCount += 1
+            return changeCount
+        }
         func readText() -> String? { items.first?.representations["public.utf8-plain-text"].map { String(decoding: $0, as: UTF8.self) } }
         func userCopies(_ text: String) { _ = writeText(text) }
     }
@@ -102,6 +116,20 @@ final class ClipboardTransactionTests: XCTestCase {
         pb.userCopies("newer")
         XCTAssertFalse(tx.finish())
         XCTAssertEqual(pb.readText(), "newer")
+    }
+
+    func testChangeCountBumpStillRestoresWhenTranscriptRemains() {
+        let pb = MockPasteboard()
+        let original = PasteboardItemSnapshot(representations: ["public.utf8-plain-text": Data("old".utf8)])
+        pb.items = [original]
+        let tx = ClipboardTransaction(pasteboard: pb)
+        tx.begin(text: "dictated")
+        let writes = pb.writeCount
+        pb.changeCount += 1
+        XCTAssertEqual(pb.readText(), "dictated")
+        XCTAssertTrue(tx.finish())
+        XCTAssertEqual(pb.writeCount, writes)
+        XCTAssertEqual(pb.items, [original])
     }
 
     func testEmptyClipboardRestoresToEmpty() {

@@ -23,24 +23,47 @@ public final class ClipboardTransaction {
     private let pasteboard: PasteboardAccess
     private var saved: [PasteboardItemSnapshot]?
     private var ourChangeCount: Int?
+    private var dictatedText: String?
 
     public init(pasteboard: PasteboardAccess) { self.pasteboard = pasteboard }
 
     public func begin(text: String) {
         saved = pasteboard.snapshotItems()
+        dictatedText = text
         ourChangeCount = pasteboard.writeText(text)
     }
 
-    public static func shouldRestore(ourChangeCount: Int?, currentChangeCount: Int) -> Bool {
+    /// Restore when the board is still ours. A change count bump that still holds the transcript
+    /// is not a user copy. A different clipboard value means the user copied, and that copy wins.
+    public static func shouldRestore(
+        ourChangeCount: Int?,
+        currentChangeCount: Int,
+        currentText: String? = nil,
+        dictatedText: String? = nil
+    ) -> Bool {
         guard let ourChangeCount else { return false }
-        return ourChangeCount == currentChangeCount
+        if ourChangeCount == currentChangeCount { return true }
+        if let dictatedText, currentText == dictatedText { return true }
+        return false
     }
 
-    /// Returns true if the previous contents were restored.
+    /// Puts the previous clipboard back. Never writes the dictated transcript.
     @discardableResult public func finish() -> Bool {
-        defer { saved = nil; ourChangeCount = nil }
-        guard let saved, Self.shouldRestore(ourChangeCount: ourChangeCount, currentChangeCount: pasteboard.changeCount) else { return false }
-        pasteboard.restoreItems(saved)
+        let snapshot = saved
+        let dictated = dictatedText
+        let expected = ourChangeCount
+        saved = nil
+        dictatedText = nil
+        ourChangeCount = nil
+        guard let snapshot else { return false }
+        let currentText = pasteboard.readText()
+        guard Self.shouldRestore(
+            ourChangeCount: expected,
+            currentChangeCount: pasteboard.changeCount,
+            currentText: currentText,
+            dictatedText: dictated
+        ) else { return false }
+        pasteboard.restoreItems(snapshot)
         return true
     }
 }

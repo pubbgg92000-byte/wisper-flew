@@ -21,9 +21,33 @@ enum FrontmostContext {
 
     static func selectedText(in axApp: AXUIElement) -> String? {
         guard let focused: AXUIElement = copy(axApp, kAXFocusedUIElementAttribute) else { return nil }
+        if isSecure(focused) { return nil }
         AXUIElementSetMessagingTimeout(focused, 0.25)
         guard let text: String = copy(focused, kAXSelectedTextAttribute) else { return nil }
         return text.isEmpty ? nil : text
+    }
+
+    static func focusedElement() -> AXUIElement? {
+        guard SystemPermission.accessibilityTrusted,
+              let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return nil }
+        let axApp = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(axApp, 0.25)
+        return copy(axApp, kAXFocusedUIElementAttribute)
+    }
+
+    /// True when the focused control is a password or other secure field.
+    static func focusedFieldIsSecure() -> Bool {
+        guard let focused = focusedElement() else { return false }
+        return isSecure(focused)
+    }
+
+    static func isSecure(_ element: AXUIElement) -> Bool {
+        let role: String? = copy(element, kAXRoleAttribute)
+        let subrole: String? = copy(element, kAXSubroleAttribute)
+        let markers: Set<String> = ["AXSecureTextField", "AXPasswordField"]
+        if let role, markers.contains(role) { return true }
+        if let subrole, markers.contains(subrole) { return true }
+        return false
     }
 
     private static func copy<T>(_ element: AXUIElement, _ attribute: String) -> T? {

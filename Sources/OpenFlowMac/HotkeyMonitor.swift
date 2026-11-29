@@ -30,6 +30,9 @@ final class HotkeyMonitor {
     }
 
     private(set) var isUsingEventTap = false
+    /// Paste keystrokes are posted by this process. The listener must ignore them or a
+    /// synthetic Command press sticks the matcher and later shortcuts never fire.
+    static var suppressSyntheticEvents = false
     private var tap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var fallbackMonitors: [Any] = []
@@ -49,13 +52,36 @@ final class HotkeyMonitor {
         }
     }
 
+    /// Keeps a working listener. A disabled tap used to stay dead, with no keyboard way to stop hands-free.
+    func ensureListening() {
+        if let tap {
+            if !CGEvent.tapIsEnabled(tap: tap) {
+                CGEvent.tapEnable(tap: tap, enable: true)
+            }
+            if CGEvent.tapIsEnabled(tap: tap) {
+                if !fallbackMonitors.isEmpty { removeFallbackMonitors() }
+                if !isUsingEventTap { setTapActive(true) }
+                return
+            }
+            removeTap()
+        }
+        installFallbackMonitors()
+        if isUsingEventTap { setTapActive(false) }
+        if installTap() { removeFallbackMonitors() }
+    }
+
     func stop() {
         retryTimer?.invalidate(); retryTimer = nil
         removeFallbackMonitors()
+        removeTap()
+        setTapActive(false)
+    }
+
+    private func removeTap() {
         if let tap { CGEvent.tapEnable(tap: tap, enable: false) }
         if let runLoopSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), runLoopSource, .commonModes) }
-        tap = nil; runLoopSource = nil
-        setTapActive(false)
+        tap = nil
+        runLoopSource = nil
     }
 
     /// Reloads bindings and forgets any held shortcut (call after settings change).
@@ -130,8 +156,14 @@ final class HotkeyMonitor {
         guard !isPaused else { return }
         syncBindings()
         let pressed = ModifierKeys(eventFlags: flags.rawValue)
+        guard !Self.suppressSyntheticEvents else { return }
         let events: [ShortcutEvent]
         switch type {
+        case .keyDown where KeyCodes.isModifier(keyCode),
+             .keyUp where KeyCodes.isModifier(keyCode):
+            // Modifier shortcuts also arrive as key events. Feeding the same flags twice is safe:
+            // the matcher only acts on the press or release edge.
+            events = matcher.flagsChanged(pressed)
         case .keyDown: events = matcher.keyDown(keyCode, pressed: pressed, isRepeat: isRepeat)
         case .keyUp: events = matcher.keyUp(keyCode)
         case .flagsChanged: events = matcher.flagsChanged(pressed)

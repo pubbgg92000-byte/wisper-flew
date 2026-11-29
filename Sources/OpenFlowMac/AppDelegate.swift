@@ -23,16 +23,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         configureMenu()
         model.onStartStop = { [weak self] in self?.controller.toggleFromUI() }
         model.onCancel = { [weak self] in self?.controller.cancelFromUI() }
+        model.onRetry = { [weak self] in self?.controller.retryFailedTake() }
+        model.refreshInputDevices()
+        model.refreshFailedTake()
         model.requestDashboard = { [weak self] in self?.showDashboard() }
         model.onShortcutRecording = { [weak self] recording in self?.hotkeys.isPaused = recording }
         model.onSettingsChanged = { [weak self] in self?.settingsChanged() }
         lastSettings = model.settings
         controller.onPhaseChange = { [weak self] _ in self?.refreshMenu() }
+        controller.onStatusChange = { [weak self] in self?.refreshMenu() }
         syncLaunchAtLogin()
         startHotkeys()
         requestPermissionsIfNeeded()
+        controller.prepareMicrophone()
         permissionTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.model.refreshPermissions() }
+            MainActor.assumeIsolated {
+                self?.model.refreshPermissions()
+                self?.model.refreshInputDevices()
+                self?.hotkeys.ensureListening()
+                self?.controller.prepareMicrophone()
+            }
         }
         let needsSetup = !SystemPermission.accessibilityTrusted || !SystemPermission.inputMonitoringGranted || !SystemPermission.microphoneGranted
         if !UserDefaults.standard.bool(forKey: "hasCompletedOnboarding") || needsSetup {
@@ -44,6 +54,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         hotkeys.stop()
         controller.cancelFromUI()
+        controller.shutdownMicrophone()
     }
 
     private func startHotkeys() {
@@ -74,6 +85,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             controller.resetShortcutState()
         }
         if old?.launchAtLogin != model.settings.launchAtLogin { syncLaunchAtLogin() }
+        if old?.inputDeviceUniqueID != model.settings.inputDeviceUniqueID { controller.prepareMicrophone() }
     }
 
     // MARK: Menu
@@ -82,10 +94,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem.button?.image = NSImage(systemSymbolName: "waveform", accessibilityDescription: "OpenFlow ready")
         let menu = NSMenu()
+        let status = menu.addItem(withTitle: model.stateText, action: nil, keyEquivalent: "")
+        status.isEnabled = false
+        menu.addItem(.separator())
         menu.addItem(withTitle: "Open OpenFlow…", action: #selector(showDashboard), keyEquivalent: "o")
         menu.addItem(withTitle: "Start Dictation", action: #selector(toggleFromMenu), keyEquivalent: "")
         menu.addItem(withTitle: "Cancel Dictation", action: #selector(cancelFromMenu), keyEquivalent: "")
         menu.addItem(withTitle: "Paste Last Transcript", action: #selector(pasteLast), keyEquivalent: "")
+        menu.addItem(withTitle: "Retry Failed Recording", action: #selector(retryFailed), keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit OpenFlow", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.autoenablesItems = false
@@ -95,16 +111,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func refreshMenu() {
         let phase = controller.phase
-        statusItem.menu?.item(at: 1)?.title = phase == .recording ? "Stop Dictation" : "Start Dictation"
-        statusItem.menu?.item(at: 1)?.isEnabled = phase != .processing
-        statusItem.menu?.item(at: 2)?.isEnabled = phase != .idle
+        let missingMicrophone = phase == .idle && (
+            model.stateText == DictationMicrophoneGate.missingStatusMessage
+                || model.stateText == DictationMicrophoneGate.disconnectedStatusMessage
+        )
+        statusItem.menu?.item(at: 0)?.title = model.stateText
+        statusItem.button?.toolTip = model.stateText
+        // 0 status, 1 separator, 2 Open, 3 Start, 4 Cancel, 5 Paste, 6 Retry
+        statusItem.menu?.item(at: 3)?.title = phase == .recording ? "Stop Dictation" : "Start Dictation"
+        statusItem.menu?.item(at: 3)?.isEnabled = phase != .processing
+        statusItem.menu?.item(at: 4)?.isEnabled = phase != .idle
+        statusItem.menu?.item(at: 6)?.isEnabled = phase == .idle && FailedTakeStore.fileExists(in: model.supportDirectory)
         let symbol: String
-        switch phase {
-        case .idle: symbol = "waveform"
-        case .recording: symbol = "waveform.circle.fill"
-        case .processing: symbol = "ellipsis.circle"
+        if missingMicrophone {
+            symbol = "mic.slash"
+        } else {
+            switch phase {
+            case .idle: symbol = "waveform"
+            case .recording: symbol = "waveform.circle.fill"
+            case .processing: symbol = "ellipsis.circle"
+            }
         }
-        statusItem.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "OpenFlow")
+        let description: String
+        if model.stateText == DictationMicrophoneGate.disconnectedStatusMessage {
+            description = "OpenFlow microphone disconnected"
+        } else if missingMicrophone {
+            description = "OpenFlow microphone not connected"
+        } else {
+            description = "OpenFlow"
+        }
+        statusItem.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: description)
     }
 
     @objc func showDashboard() {
@@ -126,8 +162,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func toggleFromMenu() { controller.toggleFromUI() }
     @objc private func cancelFromMenu() { controller.cancelFromUI() }
 
+    @objc private func retryFailed() { controller.retryFailedTake() }
+
     @objc private func pasteLast() {
-        guard let value = UserDefaults.standard.string(forKey: "lastTranscript"), !value.isEmpty else { return }
+        guard let value = UserDefaults.standard.string(forKey: SessionDefaults.lastTranscriptKey), !value.isEmpty else { return }
         _ = TextInserter().insert(value, autoPaste: true, restoreClipboard: model.settings.restoreClipboard)
     }
 
