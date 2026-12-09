@@ -88,6 +88,15 @@ final class DictationController {
         recorder.onCapReached = { [weak self] in
             MainActor.assumeIsolated { self?.recordingReachedCap() }
         }
+        recorder.onInterrupted = { [weak self] in
+            MainActor.assumeIsolated { self?.recordingInterrupted() }
+        }
+        recorder.onRouteChanged = { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.stage == .listening else { return }
+                self.model.stateText = "Microphone changed — still listening"
+            }
+        }
         activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
         ) { [weak self] note in
@@ -284,8 +293,19 @@ final class DictationController {
         let wantsSelection = commandMode || (settings.contextAwareness && settings.useSelectedTextAsContext)
         context = settings.contextAwareness || commandMode ? FrontmostContext.capture(includeSelection: wantsSelection) : nil
         commandSelection = commandMode ? context?.selectedText : nil
+        let resolution = InputDeviceResolution.resolve(
+            preferredUID: settings.inputDeviceUID, preferredName: settings.inputDeviceName,
+            available: AudioDevices.inputDevices()
+        )
+        var micNote = resolution.note
         do {
-            try recorder.start()
+            do {
+                try recorder.start(deviceUID: resolution.uid)
+            } catch RecorderError.selectedDeviceUnavailable {
+                // The chosen microphone vanished between listing and opening it: fall back to the default.
+                micNote = InputDeviceResolution.missing(name: settings.inputDeviceName ?? "The selected microphone").note
+                try recorder.start(deviceUID: nil)
+            }
         } catch {
             machine.reset()
             model.stateText = error.localizedDescription
@@ -299,7 +319,8 @@ final class DictationController {
         generation += 1
         stage = .listening
         model.isRecording = true
-        model.stateText = commandMode ? "Command mode — say how to change the selected text" : "Listening…"
+        let listeningText = commandMode ? "Command mode — say how to change the selected text" : "Listening…"
+        model.stateText = micNote.map { "\(listeningText) \($0)" } ?? listeningText
         overlay.model.hint = cancelHint
         overlay.beginListening(commandMode ? .command : .listening)
         // Delay the start sound so quick accidental taps stay silent.
@@ -358,6 +379,18 @@ final class DictationController {
         stage = .transcribing
         model.stateText = "Reached the \(Int(AudioRecorder.maxDuration / 60))-minute limit — transcribing what was recorded…"
         overlay.update(.processing("Time limit reached — transcribing…"))
+        captureAndTranscribe()
+    }
+
+    /// The microphone disappeared mid-recording and could not be reopened: transcribe what was kept.
+    private func recordingInterrupted() {
+        guard stage == .listening else { return }
+        feedbackWork?.cancel(); feedbackWork = nil
+        machine.reset()
+        overlay.freezeTimer()
+        stage = .transcribing
+        model.stateText = "Microphone disconnected — transcribing what was recorded…"
+        overlay.update(.processing("Mic disconnected — transcribing…"))
         captureAndTranscribe()
     }
 
