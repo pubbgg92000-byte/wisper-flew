@@ -60,10 +60,12 @@ enum FrontmostContext {
         let beforeSelected: String? = copy(focused, kAXSelectedTextAttribute)
         guard AXUIElementSetAttributeValue(focused, kAXSelectedTextAttribute as CFString, text as CFTypeRef) == .success else { return false }
         let afterValue: String? = copy(focused, kAXValueAttribute)
-        if let afterValue, afterValue != beforeValue, afterValue.contains(text) { return true }
         let afterSelected: String? = copy(focused, kAXSelectedTextAttribute)
-        if let afterSelected, afterSelected == text, afterSelected != beforeSelected { return true }
-        return false
+        // Unknown (nothing readable) falls back to ⌘V; a changed field never does, so text is not typed twice.
+        return AccessibilityInsertCheck.verdict(
+            text: text, beforeValue: beforeValue, afterValue: afterValue,
+            beforeSelected: beforeSelected, afterSelected: afterSelected
+        ) == .inserted
     }
 
     private static func copy<T>(_ element: AXUIElement, _ attribute: String) -> T? {
