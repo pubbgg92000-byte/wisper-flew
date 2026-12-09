@@ -452,13 +452,17 @@ final class DictationController {
         do {
             if let client {
                 do {
-                    raw = try await client.transcribe(
-                        wav: audio.wav,
-                        model: settings.transcriptionModel(for: provider),
-                        language: ProviderCatalog.whisperLanguageCode(for: settings.localeIdentifier),
-                        prompt: PromptBuilder.transcriptionHint(dictionary: settings.dictionary, snippets: settings.snippets),
-                        timeout: max(20, audio.duration * 1.5)
-                    )
+                    let model = settings.transcriptionModel(for: provider)
+                    let language = ProviderCatalog.whisperLanguageCode(for: settings.localeIdentifier)
+                    let hint = PromptBuilder.transcriptionHint(dictionary: settings.dictionary, snippets: settings.snippets)
+                    // Long takes exceed the providers' 25 MB upload limit, so they go up in ≤10-minute parts.
+                    raw = try await ChunkedTranscription.transcribe(wav: audio.wav, sampleRate: AudioRecorder.sampleRate) { part, duration, index, count in
+                        if count > 1 { await MainActor.run { self.update("Transcribing part \(index) of \(count)…", gen: gen) } }
+                        return try await client.transcribe(
+                            wav: part, model: model, language: language, prompt: hint,
+                            timeout: max(20, duration * 1.5)
+                        )
+                    }
                     engineParts.append("\(ProviderCatalog.displayName(for: provider)) \(settings.transcriptionModel(for: provider))")
                 } catch {
                     guard alive(gen) else { return }
