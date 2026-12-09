@@ -266,11 +266,23 @@ public struct AppSettings: Codable, Sendable, Equatable {
 
 public actor HistoryStore {
     private let fileURL: URL
-    private let limit: Int
+    private var limit: Int
 
     public init(fileURL: URL, limit: Int = 100) {
         self.fileURL = fileURL
-        self.limit = limit
+        self.limit = max(0, limit)
+    }
+
+    /// Persists a new retention limit: older entries beyond it are removed from the file, not just hidden.
+    public func setLimit(_ newLimit: Int) throws {
+        limit = max(0, newLimit)
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
+        let entries = load()
+        if limit == 0 {
+            try clear()
+        } else if entries.count > limit {
+            try replace(with: entries)
+        }
     }
 
     public func load() -> [TranscriptEntry] {

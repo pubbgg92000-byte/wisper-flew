@@ -9,12 +9,16 @@ final class AppModel: ObservableObject {
         didSet {
             guard settings != oldValue else { return }
             saveSettings()
-            if settings.historyLimit != oldValue.historyLimit { Task { await reloadHistory() } }
+            if settings.historyLimit != oldValue.historyLimit { Task { await applyHistoryLimit() } }
         }
     }
     @Published var history: [TranscriptEntry] = []
     @Published var stateText = "Ready"
+    /// The one source of truth for what dictation is doing. Home, the menu bar and the overlay all read it.
+    @Published var stage: DictationStage = .idle
     @Published var isRecording = false
+    /// A failed transcription kept its audio on disk and can be retried.
+    @Published var retryAvailable = false
     @Published var permissionRevision = 0
     @Published var launchAtLoginNote: String?
     @Published var permissionWarning: String?
@@ -34,16 +38,19 @@ final class AppModel: ObservableObject {
     var onSettingsChanged: (() -> Void)?
     var onStartStop: (() -> Void)?
     var onCancel: (() -> Void)?
+    var onRetry: (() -> Void)?
+    var onDiscardRetry: (() -> Void)?
     var requestDashboard: (() -> Void)?
     /// Called when a Settings shortcut recorder starts/stops capturing, so global shortcuts pause.
     var onShortcutRecording: ((Bool) -> Void)?
 
+    let appSupportURL: URL
     private let settingsURL: URL
     private let historyStore: HistoryStore
 
     init(appSupportURL: URL) {
+        self.appSupportURL = appSupportURL
         settingsURL = appSupportURL.appendingPathComponent("settings.json")
-        historyStore = HistoryStore(fileURL: appSupportURL.appendingPathComponent("history.json"), limit: 500)
         var loaded: AppSettings
         if let data = try? Data(contentsOf: settingsURL),
            let decoded = try? JSONDecoder().decode(AppSettings.self, from: data) {
@@ -65,10 +72,11 @@ final class AppModel: ObservableObject {
             UserDefaults.standard.set(true, forKey: "didAdoptFnHoldShortcut")
         }
         settings = loaded
+        historyStore = HistoryStore(fileURL: appSupportURL.appendingPathComponent("history.json"), limit: loaded.historyLimit)
         if migrateShortcut { saveSettings() }
         refreshKeys()
         refreshPermissions()
-        Task { await reloadHistory() }
+        Task { await applyHistoryLimit() }
     }
 
     // MARK: Settings
@@ -186,9 +194,51 @@ final class AppModel: ObservableObject {
         history = Array(all.prefix(max(0, settings.historyLimit)))
     }
 
+    /// Writes the retention limit through to the history file, so a lower limit deletes older entries on disk.
+    func applyHistoryLimit() async {
+        try? await historyStore.setLimit(settings.historyLimit)
+        if settings.historyLimit == 0 { forgetLastTranscript() }
+        await reloadHistory()
+    }
+
+    /// "Paste Last Transcript" source: in memory always, in UserDefaults only while history is kept.
+    let lastTranscriptStore = LastTranscriptStore()
+
+    func rememberLastTranscript(_ text: String) {
+        lastTranscriptStore.remember(text, persist: settings.historyLimit > 0)
+    }
+
+    func forgetLastTranscript() { lastTranscriptStore.forget() }
+
+    var pasteableLastTranscript: String? { lastTranscriptStore.value }
+
     func clearHistory() async {
         try? await historyStore.clear()
         history = []
+        forgetLastTranscript()
+    }
+
+    /// Remembers wording fixes when the user explicitly saves a correction in History. Only the raw transcript is
+    /// compared, never OpenFlow's own cleaned text, and nothing is learned automatically.
+    @discardableResult
+    func trainCorrection(for entry: TranscriptEntry, corrected: String) async -> Int {
+        let written = corrected.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !written.isEmpty else { return 0 }
+        let result = CorrectionLearner.learn(from: entry, corrected: written, into: settings.dictionary)
+        let unique = result.learned
+        if !unique.isEmpty { settings.dictionary = result.dictionary }
+        var items = history
+        if let index = items.firstIndex(where: { $0.id == entry.id }) {
+            let current = items[index]
+            items[index] = TranscriptEntry(
+                id: current.id, createdAt: current.createdAt, rawText: current.rawText, cleanedText: written,
+                appName: current.appName, mode: current.mode, engine: current.engine
+            )
+            try? await historyStore.replace(with: items)
+            history = items
+        }
+        stateText = unique.isEmpty ? "No wording change to learn" : "Learned \(unique.count) correction\(unique.count == 1 ? "" : "s"). They will auto-correct next time."
+        return unique.count
     }
 
     func deleteHistoryEntry(_ entry: TranscriptEntry) async {
@@ -222,6 +272,7 @@ final class AppModel: ObservableObject {
     }
 
     func resetAllData() async {
+        onDiscardRetry?()
         await clearHistory()
         try? FileManager.default.removeItem(at: settingsURL)
         settings = AppSettings()

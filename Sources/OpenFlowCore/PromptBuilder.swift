@@ -34,7 +34,7 @@ public enum PromptBuilder {
             lines.append("")
             lines.append("Editing level: FULL.")
             lines.append("- Remove fillers, false starts, stutters and repeated words.")
-            lines.append("- Self-corrections: when the speaker corrects themselves (\"no wait\", \"actually\", \"sorry\", \"I mean\", \"scratch that\", \"make that\"), keep only the corrected version and drop the abandoned part.")
+            lines.append("- Self-corrections: when the speaker corrects themselves (\"no wait\", \"sorry\", \"I mean\", \"scratch that\", \"make that\"), keep only the corrected version and drop the abandoned part. Words like \"actually\" and \"rather\" are ordinary speech, not corrections: keep them. Never change or invent numbers, dates, weekdays or names.")
             lines.append("- Fix grammar, punctuation and capitalization; split run-on speech into clear sentences and paragraphs.")
             lines.append("- When the speaker lists items (\"first... second...\", \"one, two, three\", \"bullet point\", \"number one\"), format them as a list with one item per line (numbered if they were counted, otherwise \"- \" bullets).")
             lines.append("- Convert spoken punctuation and formatting commands (\"comma\", \"new line\", \"new paragraph\", \"question mark\") into the symbols or breaks.")

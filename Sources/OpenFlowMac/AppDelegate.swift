@@ -2,11 +2,17 @@ import AppKit
 import SwiftUI
 import AVFoundation
 import Speech
+import Combine
 import OpenFlowCore
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
+    private var startItem: NSMenuItem?
+    private var cancelItem: NSMenuItem?
+    private var retryItem: NSMenuItem?
+    private var pasteLastItem: NSMenuItem?
+    private var stageObservers: [AnyCancellable] = []
     private var dashboardWindow: NSWindow?
     private lazy var model = AppModel(appSupportURL: Self.appSupportURL)
     private lazy var controller = DictationController(model: model)
@@ -23,11 +29,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         configureMenu()
         model.onStartStop = { [weak self] in self?.controller.toggleFromUI() }
         model.onCancel = { [weak self] in self?.controller.cancelFromUI() }
+        model.onRetry = { [weak self] in self?.controller.retryLastTake() }
+        model.onDiscardRetry = { [weak self] in self?.controller.discardRetry() }
         model.requestDashboard = { [weak self] in self?.showDashboard() }
         model.onShortcutRecording = { [weak self] recording in self?.hotkeys.isPaused = recording }
         model.onSettingsChanged = { [weak self] in self?.settingsChanged() }
         lastSettings = model.settings
-        controller.onPhaseChange = { [weak self] _ in self?.refreshMenu() }
+        // The menu bar reads the same published stage as Home.
+        stageObservers = [
+            model.$stage.receive(on: RunLoop.main).sink { [weak self] _ in self?.refreshMenu() },
+            model.$retryAvailable.receive(on: RunLoop.main).sink { [weak self] _ in self?.refreshMenu() }
+        ]
         syncLaunchAtLogin()
         startHotkeys()
         requestPermissionsIfNeeded()
@@ -83,9 +95,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.button?.image = NSImage(systemSymbolName: "waveform", accessibilityDescription: "OpenFlow ready")
         let menu = NSMenu()
         menu.addItem(withTitle: "Open OpenFlow…", action: #selector(showDashboard), keyEquivalent: "o")
-        menu.addItem(withTitle: "Start Dictation", action: #selector(toggleFromMenu), keyEquivalent: "")
-        menu.addItem(withTitle: "Cancel Dictation", action: #selector(cancelFromMenu), keyEquivalent: "")
-        menu.addItem(withTitle: "Paste Last Transcript", action: #selector(pasteLast), keyEquivalent: "")
+        startItem = menu.addItem(withTitle: "Start Dictation", action: #selector(toggleFromMenu), keyEquivalent: "")
+        cancelItem = menu.addItem(withTitle: "Cancel Dictation", action: #selector(cancelFromMenu), keyEquivalent: "")
+        retryItem = menu.addItem(withTitle: "Retry Last Recording", action: #selector(retryFromMenu), keyEquivalent: "")
+        pasteLastItem = menu.addItem(withTitle: "Paste Last Transcript", action: #selector(pasteLast), keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit OpenFlow", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.autoenablesItems = false
@@ -94,17 +107,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func refreshMenu() {
-        let phase = controller.phase
-        statusItem.menu?.item(at: 1)?.title = phase == .recording ? "Stop Dictation" : "Start Dictation"
-        statusItem.menu?.item(at: 1)?.isEnabled = phase != .processing
-        statusItem.menu?.item(at: 2)?.isEnabled = phase != .idle
+        let stage = model.stage
+        startItem?.title = stage == .listening ? "Stop Dictation" : "Start Dictation"
+        startItem?.isEnabled = !stage.isBusy
+        cancelItem?.isEnabled = stage.isActive
+        retryItem?.isHidden = !model.retryAvailable
+        retryItem?.isEnabled = model.retryAvailable && stage == .idle
+        pasteLastItem?.isEnabled = stage == .idle
         let symbol: String
-        switch phase {
+        switch stage {
         case .idle: symbol = "waveform"
-        case .recording: symbol = "waveform.circle.fill"
-        case .processing: symbol = "ellipsis.circle"
+        case .listening: symbol = "waveform.circle.fill"
+        case .transcribing, .refining, .inserting: symbol = "ellipsis.circle"
         }
-        statusItem.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "OpenFlow")
+        statusItem.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "OpenFlow — \(stage.label)")
     }
 
     @objc func showDashboard() {
@@ -126,10 +142,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func toggleFromMenu() { controller.toggleFromUI() }
     @objc private func cancelFromMenu() { controller.cancelFromUI() }
 
-    @objc private func pasteLast() {
-        guard let value = UserDefaults.standard.string(forKey: "lastTranscript"), !value.isEmpty else { return }
-        _ = TextInserter().insert(value, autoPaste: true, restoreClipboard: model.settings.restoreClipboard)
-    }
+    @objc private func retryFromMenu() { controller.retryLastTake() }
+
+    @objc private func pasteLast() { controller.pasteLastTranscript() }
 
     // MARK: Login item & permissions
 

@@ -58,53 +58,98 @@ public struct TextCleaner: Sendable {
         snippets: [Snippet]
     ) -> String {
         var value = clean(input, options: options)
-
-        // Handle the most common spoken correction pattern conservatively.
-        value = value.replacingOccurrences(
-            of: "(?i)\\b([^,.!?]+?)\\s+(?:sorry|I mean|rather)\\s+([^,.!?]+)(?=([,.!?]|$))",
-            with: "$2",
-            options: .regularExpression
-        )
-
-        for snippet in snippets where snippet.isEnabled {
-            let escaped = NSRegularExpression.escapedPattern(for: snippet.trigger)
-            value = value.replacingOccurrences(
-                of: "(?i)\\b\(escaped)\\b",
-                with: snippet.expansion,
-                options: .regularExpression
-            )
-        }
-
-        for entry in dictionary where entry.isEnabled {
-            let escaped = NSRegularExpression.escapedPattern(for: entry.spoken)
-            value = value.replacingOccurrences(
-                of: "(?i)\\b\(escaped)\\b",
-                with: entry.replacement,
-                options: .regularExpression
-            )
-        }
-        return value
+        value = Self.applyShortSelfCorrections(value)
+        return applyReplacements(value, dictionary: dictionary, snippets: snippets)
     }
 
-    /// Applies snippet expansions and dictionary replacements only, without other cleanup.
+    /// Applies snippet expansions and dictionary replacements in one pass, without other cleanup.
     public func applyReplacements(_ input: String, dictionary: [DictionaryEntry], snippets: [Snippet]) -> String {
-        var value = input
-        for snippet in snippets where snippet.isEnabled && !snippet.trigger.isEmpty {
-            let escaped = NSRegularExpression.escapedPattern(for: snippet.trigger)
-            value = value.replacingOccurrences(of: "(?i)\\b\(escaped)\\b", with: NSRegularExpression.escapedTemplate(for: snippet.expansion), options: .regularExpression)
-        }
-        value = applyDictionary(value, dictionary: dictionary)
-        return value
+        let snippetRules = snippets.filter(\.isEnabled).map { SpokenRule(spoken: $0.trigger, written: $0.expansion) }
+        let dictionaryRules = dictionary.filter(\.isEnabled).map { SpokenRule(spoken: $0.spoken, written: $0.replacement) }
+        return Self.replace(in: input, rules: snippetRules + dictionaryRules)
     }
 
     /// Replaces spoken forms with their preferred written forms (case-insensitive, whole words).
     public func applyDictionary(_ input: String, dictionary: [DictionaryEntry]) -> String {
-        var value = input
-        for entry in dictionary where entry.isEnabled && !entry.spoken.isEmpty {
-            let escaped = NSRegularExpression.escapedPattern(for: entry.spoken)
-            value = value.replacingOccurrences(of: "(?i)\\b\(escaped)\\b", with: NSRegularExpression.escapedTemplate(for: entry.replacement), options: .regularExpression)
+        applyReplacements(input, dictionary: dictionary, snippets: [])
+    }
+
+    // MARK: Replacement engine
+
+    private struct SpokenRule {
+        let spoken: String
+        let written: String
+    }
+
+    /// One left-to-right pass: longer spoken forms win, replacement text is literal (no `$1`/`\` templates),
+    /// and text that was just inserted is never rewritten again. Earlier rules win ties (snippets before dictionary).
+    private static func replace(in input: String, rules: [SpokenRule]) -> String {
+        var lookup: [String: String] = [:]
+        var ordered: [SpokenRule] = []
+        for rule in rules {
+            let spoken = rule.spoken.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = spoken.lowercased()
+            guard !spoken.isEmpty, lookup[key] == nil else { continue }
+            lookup[key] = rule.written
+            ordered.append(SpokenRule(spoken: spoken, written: rule.written))
         }
-        return value
+        guard !ordered.isEmpty else { return input }
+        let longestFirst = ordered.enumerated().sorted {
+            $0.element.spoken.count != $1.element.spoken.count
+                ? $0.element.spoken.count > $1.element.spoken.count
+                : $0.offset < $1.offset
+        }.map(\.element)
+        let alternatives = longestFirst.map { NSRegularExpression.escapedPattern(for: $0.spoken) }.joined(separator: "|")
+        let pattern = "(?<![\\p{L}\\p{N}_])(?:\(alternatives))(?![\\p{L}\\p{N}_])"
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return input }
+        let source = input as NSString
+        var output = ""
+        var cursor = 0
+        for match in regex.matches(in: input, range: NSRange(location: 0, length: source.length)) {
+            output += source.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
+            let matched = source.substring(with: match.range)
+            output += lookup[matched.lowercased()] ?? matched
+            cursor = match.range.location + match.range.length
+        }
+        output += source.substring(from: cursor)
+        return output
+    }
+
+    // MARK: Self-correction
+
+    /// Repairs only a short, unambiguous slip: one word, a marker ("sorry", "I mean", "no wait"), then one word of
+    /// the same kind (weekday, month or number). "meet on Tuesday sorry Wednesday" becomes "meet on Wednesday".
+    /// Anything else is left alone, so "I'm sorry Dave", "I actually enjoyed it" and "I would rather walk" survive.
+    static func applyShortSelfCorrections(_ input: String) -> String {
+        let word = "[\\p{L}\\p{N}][\\p{L}\\p{N}:'’]*"
+        let pattern = "(?<![\\p{L}\\p{N}:'’])(\(word)),?\\s+(?:sorry|i mean|no wait),?\\s+(\(word))(?![\\p{L}\\p{N}:'’])"
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return input }
+        let source = input as NSString
+        var result = input as NSString
+        for match in regex.matches(in: input, range: NSRange(location: 0, length: source.length)).reversed() {
+            let before = source.substring(with: match.range(at: 1))
+            let after = source.substring(with: match.range(at: 2))
+            guard let kind = WordKind.of(before), kind == WordKind.of(after) else { continue }
+            result = result.replacingCharacters(in: match.range, with: after) as NSString
+        }
+        return result as String
+    }
+
+    private enum WordKind {
+        case weekday, month, number
+
+        static func of(_ word: String) -> WordKind? {
+            let lower = word.lowercased()
+            if weekdays.contains(lower) { return .weekday }
+            if months.contains(lower) { return .month }
+            if lower.contains(where: \.isNumber) || NumberWords.values[lower] != nil { return .number }
+            return nil
+        }
+
+        static let weekdays: Set<String> = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+        static let months: Set<String> = [
+            "january", "february", "march", "april", "may", "june", "july",
+            "august", "september", "october", "november", "december"
+        ]
     }
 }
-

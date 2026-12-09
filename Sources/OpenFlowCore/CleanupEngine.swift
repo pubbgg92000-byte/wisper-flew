@@ -89,8 +89,12 @@ public enum CleanupEngine {
             if OutputSanitizer.looksLikeAnAnswer(raw: trimmed, output: text) {
                 return CleanupOutcome(text: localCleanup(trimmed, settings: settings), usedAI: false, fallbackReason: "Model output looked like an answer, not a rewrite")
             }
-            text = protector.restore(text)
+            if let reason = CleanupChangeGuard.unsupportedChange(raw: trimmed, output: text, dictionary: settings.dictionary) {
+                return CleanupOutcome(text: localCleanup(trimmed, settings: settings), usedAI: false, fallbackReason: reason)
+            }
+            // Dictionary first, then snippets: an expansion the user wrote is inserted exactly as written.
             text = TextCleaner().applyDictionary(text, dictionary: settings.dictionary)
+            text = protector.restore(text)
             return CleanupOutcome(text: text, usedAI: true)
         } catch {
             return CleanupOutcome(text: localCleanup(trimmed, settings: settings), usedAI: false, fallbackReason: error.localizedDescription)

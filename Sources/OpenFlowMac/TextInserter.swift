@@ -49,70 +49,96 @@ final class SystemPasteboard: PasteboardAccess {
     func readText() -> String? { pasteboard.string(forType: .string) }
 }
 
+/// macOS side of insertion: Accessibility, ⌘V and ⌘C. The decisions live in `InsertionFlow` (OpenFlowCore).
 @MainActor
-final class TextInserter {
-    enum Outcome: Equatable {
-        case pasted
-        case copiedOnly(String)
+final class TextInserter: InsertionBackend {
+    /// How long to wait for the target app to read the clipboard before restoring the old contents.
+    static let restoreDelay: TimeInterval = 1.2
+
+    private var targetPID: pid_t?
+    /// Restore for the previous paste, if its timer has not fired yet.
+    private var pendingRestore: (() -> Bool)?
+    private var restoreGeneration = 0
+
+    // MARK: InsertionBackend
+
+    var canUseAccessibility: Bool { SystemPermission.accessibilityTrusted }
+    var canPostKeys: Bool { SystemPermission.canPostEvents }
+
+    func prepareTarget() async {
+        let pid = targetPID ?? Self.targetProcessID()
+        if let pid, let app = NSRunningApplication(processIdentifier: pid),
+           NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
+            NSApp.yieldActivation(to: app)
+            app.activate()
+        }
+        try? await Task.sleep(nanoseconds: 180_000_000)
     }
 
-    /// How long to wait for the target app to read the clipboard before restoring the old contents.
-    static let restoreDelay: TimeInterval = 0.8
+    func focusedFieldIsSecure() -> Bool { FrontmostContext.focusedFieldIsSecure() }
 
-    func insert(_ text: String, autoPaste: Bool, restoreClipboard: Bool) -> Outcome {
+    func insertViaAccessibility(_ text: String) -> Bool { FrontmostContext.insertIntoFocusedField(text) }
+
+    func postPaste() -> Bool { Self.postKeyCombo(CGKeyCode(kVK_ANSI_V)) }
+
+    // MARK: Public API
+
+    /// Inserts `text` and returns what really happened. Success is reported only after Accessibility or ⌘V finished.
+    /// `shouldContinue` is checked right before anything is inserted so a cancelled dictation never types.
+    func insert(_ text: String, autoPaste: Bool, restoreClipboard: Bool, targetPID: pid_t? = nil, shouldContinue: () -> Bool = { true }) async -> InsertionOutcome {
+        // Finish an earlier paste's restore first so its temporary text is never mistaken for the user's clipboard.
+        if let pendingRestore { _ = pendingRestore(); self.pendingRestore = nil }
+        self.targetPID = targetPID
         let pasteboard = SystemPasteboard()
-        guard autoPaste else {
-            pasteboard.writeText(text)
-            return .copiedOnly("Auto-paste is off — copied to the clipboard.")
-        }
-        guard SystemPermission.canPostEvents else {
-            pasteboard.writeText(text)
-            return .copiedOnly("Copied, but not pasted: allow OpenFlow under Privacy & Security → Accessibility, then press ⌘V.")
-        }
-        if restoreClipboard {
-            pasteboard.markTransient = true
-            let transaction = ClipboardTransaction(pasteboard: pasteboard)
-            transaction.begin(text: text)
-            Self.postKeyCombo(CGKeyCode(kVK_ANSI_V))
-            DispatchQueue.main.asyncAfter(deadline: .now() + Self.restoreDelay) {
-                transaction.finish()
+        // Ask clipboard managers to ignore the temporary paste text when it will be swapped back.
+        pasteboard.markTransient = autoPaste && restoreClipboard
+        let result = await InsertionFlow.perform(
+            text: text, autoPaste: autoPaste, restoreClipboard: restoreClipboard,
+            backend: self, pasteboard: pasteboard, shouldContinue: shouldContinue
+        )
+        if let restore = result.restoreClipboard {
+            restoreGeneration += 1
+            let generation = restoreGeneration
+            pendingRestore = restore
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(Self.restoreDelay * 1_000_000_000))
+                _ = restore()   // idempotent; a user copy made in the meantime wins (ClipboardTransaction)
+                if let self, self.restoreGeneration == generation { self.pendingRestore = nil }
             }
-        } else {
-            pasteboard.writeText(text)
-            Self.postKeyCombo(CGKeyCode(kVK_ANSI_V))
         }
-        return .pasted
+        return result.outcome
     }
 
     /// Copies the current selection with ⌘C, returns it, and restores the previous clipboard.
+    /// Refuses password fields.
     func copySelection() async -> String? {
-        guard SystemPermission.canPostEvents else { return nil }
-        let pasteboard = SystemPasteboard()
-        let saved = pasteboard.snapshotItems()
-        let before = pasteboard.changeCount
-        Self.postKeyCombo(CGKeyCode(kVK_ANSI_C))
-        var text: String?
-        for _ in 0..<12 {
-            try? await Task.sleep(nanoseconds: 50_000_000)
-            if pasteboard.changeCount != before {
-                text = pasteboard.readText()
-                break
-            }
-        }
-        if pasteboard.changeCount != before { pasteboard.restoreItems(saved) }
-        guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-        return text
+        await SelectionCapture.read(
+            pasteboard: SystemPasteboard(),
+            isSecureField: { FrontmostContext.focusedFieldIsSecure() },
+            canPostKeys: SystemPermission.canPostEvents,
+            postCopy: { Self.postKeyCombo(CGKeyCode(kVK_ANSI_C)) },
+            pause: { try? await Task.sleep(nanoseconds: 50_000_000) }
+        )
     }
 
-    static func postKeyCombo(_ key: CGKeyCode, flags: CGEventFlags = .maskCommand) {
+    static func targetProcessID() -> pid_t? {
+        guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
+        if app.bundleIdentifier == Bundle.main.bundleIdentifier { return nil }
+        return app.processIdentifier
+    }
+
+    @discardableResult
+    static func postKeyCombo(_ key: CGKeyCode, flags: CGEventFlags = .maskCommand) -> Bool {
+        // Post a normal Command shortcut. Sending it only to a process id is ignored by
+        // browsers and Electron apps, so the text never appears even though we report success.
         let source = CGEventSource(stateID: .combinedSessionState)
-        // Ignore physically held modifiers (e.g. Fn/Shift still down from the shortcut).
-        source?.setLocalEventsFilterDuringSuppressionState([.permitLocalMouseEvents, .permitSystemDefinedEvents], state: .eventSuppressionStateSuppressionInterval)
-        let down = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: true)
-        let up = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: false)
-        down?.flags = flags
-        up?.flags = flags
-        down?.post(tap: .cghidEventTap)
-        up?.post(tap: .cghidEventTap)
+        source?.localEventsSuppressionInterval = 0
+        guard let down = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: false) else { return false }
+        down.flags = flags
+        up.flags = flags
+        down.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
+        return true
     }
 }
