@@ -107,6 +107,22 @@ struct DashboardView: View {
                         Text(model.settings.localeIdentifier).tag(model.settings.localeIdentifier)
                     }
                 }
+                Picker("Microphone", selection: $model.selectedInputUID) {
+                    Text("System default" + (model.defaultInputName.map { " (\($0))" } ?? "")).tag("")
+                    ForEach(model.inputDevices) { device in
+                        Text(device.isBluetooth ? "\(device.name) — Bluetooth" : device.name).tag(device.uid)
+                    }
+                    if let uid = model.settings.inputDeviceUID, !model.inputDevices.contains(where: { $0.uid == uid }) {
+                        Text("\(model.settings.inputDeviceName ?? "Selected microphone") — not connected").tag(uid)
+                    }
+                }
+                HStack {
+                    Text("Bluetooth earbuds switch to a lower-quality call mode while recording; a wired or built-in mic usually transcribes better.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Refresh") { model.refreshInputDevices() }
+                }
+                .onAppear { model.refreshInputDevices() }
                 Toggle("Paste automatically", isOn: $model.settings.automaticPaste)
                 Toggle("Restore my clipboard after pasting", isOn: $model.settings.restoreClipboard)
                     .disabled(!model.settings.automaticPaste)

@@ -22,6 +22,28 @@ final class AppModel: ObservableObject {
     @Published var permissionRevision = 0
     @Published var launchAtLoginNote: String?
     @Published var permissionWarning: String?
+    /// Microphones macOS currently reports, for the Settings picker.
+    @Published private(set) var inputDevices: [AudioInputDevice] = []
+    @Published private(set) var defaultInputName: String?
+
+    func refreshInputDevices() {
+        inputDevices = AudioDevices.inputDevices()
+        defaultInputName = AudioDevices.defaultInputName()
+    }
+
+    /// "" means follow the macOS default input.
+    var selectedInputUID: String {
+        get { settings.inputDeviceUID ?? "" }
+        set {
+            if newValue.isEmpty {
+                settings.inputDeviceUID = nil
+                settings.inputDeviceName = nil
+            } else {
+                settings.inputDeviceUID = newValue
+                settings.inputDeviceName = inputDevices.first { $0.uid == newValue }?.name ?? settings.inputDeviceName
+            }
+        }
+    }
 
     // Live permission state (refreshed on a timer).
     @Published private(set) var microphoneGranted = false

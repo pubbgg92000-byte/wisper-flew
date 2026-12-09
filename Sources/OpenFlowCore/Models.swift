@@ -169,6 +169,10 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var useSelectedTextAsContext = false
     /// Use Apple on-device speech if the cloud request fails.
     public var appleSpeechFallback = true
+    /// Microphone to record from (Core Audio UID). nil = follow the macOS default input.
+    public var inputDeviceUID: String?
+    /// Name of that microphone, so Settings can show it while it is disconnected.
+    public var inputDeviceName: String?
 
     /// Legacy flag kept for older callers: true unless cleanup is off.
     public var cleanupEnabled: Bool {
@@ -199,7 +203,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
              cleanupEnabled, cleanupLevel, automaticPaste, restoreClipboard, soundEnabled, launchAtLogin,
              historyLimit, dictionary, snippets, provider, groqTranscriptionModel, groqCleanupModel,
              openAITranscriptionModel, openAICleanupModel, contextAwareness, useSelectedTextAsContext,
-             appleSpeechFallback
+             appleSpeechFallback, inputDeviceUID, inputDeviceName
     }
 
     public init(from decoder: Decoder) throws {
@@ -234,6 +238,8 @@ public struct AppSettings: Codable, Sendable, Equatable {
         contextAwareness = try values.decodeIfPresent(Bool.self, forKey: .contextAwareness) ?? true
         useSelectedTextAsContext = try values.decodeIfPresent(Bool.self, forKey: .useSelectedTextAsContext) ?? false
         appleSpeechFallback = try values.decodeIfPresent(Bool.self, forKey: .appleSpeechFallback) ?? true
+        inputDeviceUID = try values.decodeIfPresent(String.self, forKey: .inputDeviceUID)
+        inputDeviceName = try values.decodeIfPresent(String.self, forKey: .inputDeviceName)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -261,6 +267,8 @@ public struct AppSettings: Codable, Sendable, Equatable {
         try c.encode(contextAwareness, forKey: .contextAwareness)
         try c.encode(useSelectedTextAsContext, forKey: .useSelectedTextAsContext)
         try c.encode(appleSpeechFallback, forKey: .appleSpeechFallback)
+        try c.encodeIfPresent(inputDeviceUID, forKey: .inputDeviceUID)
+        try c.encodeIfPresent(inputDeviceName, forKey: .inputDeviceName)
     }
 }
 
