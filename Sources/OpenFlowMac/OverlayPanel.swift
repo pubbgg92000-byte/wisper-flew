@@ -180,6 +180,11 @@ final class OverlayController {
     private var panel: NSPanel?
     private var hideWork: DispatchWorkItem?
 
+    /// Builds the window ahead of time (hidden) so the first appearance does not pay for creating it.
+    func prewarm() {
+        if panel == nil { panel = makePanel() }
+    }
+
     func show(_ state: OverlayState) {
         hideWork?.cancel(); hideWork = nil
         if case .listening = state { model.resetLevels(); model.startClock() }

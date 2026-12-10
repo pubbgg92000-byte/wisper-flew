@@ -6,8 +6,13 @@ import OpenFlowCore
 enum FrontmostContext {
     static func capture(includeSelection: Bool) -> AppContext {
         let app = NSWorkspace.shared.frontmostApplication
-        var context = AppContext(bundleID: app?.bundleIdentifier, appName: app?.localizedName)
-        guard SystemPermission.accessibilityTrusted, let pid = app?.processIdentifier else { return context }
+        return capture(pid: app?.processIdentifier, bundleID: app?.bundleIdentifier, appName: app?.localizedName, includeSelection: includeSelection)
+    }
+
+    /// Same, for an app that is already known. Safe to run off the main thread: it only talks to Accessibility.
+    static func capture(pid: pid_t?, bundleID: String?, appName: String?, includeSelection: Bool) -> AppContext {
+        var context = AppContext(bundleID: bundleID, appName: appName)
+        guard SystemPermission.accessibilityTrusted, let pid else { return context }
         let axApp = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(axApp, 0.25)
         if let window: AXUIElement = copy(axApp, kAXFocusedWindowAttribute) {

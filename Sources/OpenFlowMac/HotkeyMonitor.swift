@@ -29,6 +29,8 @@ final class HotkeyMonitor {
         didSet { if isPaused { matcher.reset() } }
     }
 
+    /// Milliseconds the most recent keyboard event waited for the main thread.
+    fileprivate(set) var lastEventLag: Double = 0
     private(set) var isUsingEventTap = false
     private var tap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
@@ -151,7 +153,9 @@ private func hotkeyTapCallback(proxy: CGEventTapProxy, type: CGEventType, event:
     let keyCode = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
     let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
     let flags = event.flags
+    let timestamp = event.timestamp
     MainActor.assumeIsolated {
+        monitor.lastEventLag = Latency.eventLag(timestamp: timestamp)
         monitor.handle(type: type, keyCode: keyCode, flags: flags, isRepeat: isRepeat)
     }
     return Unmanaged.passUnretained(event)

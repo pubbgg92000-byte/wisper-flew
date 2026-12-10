@@ -18,6 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var controller = DictationController(model: model)
     private let hotkeys = HotkeyMonitor()
     private var permissionTimer: Timer?
+    private var permissionTick = 0
     private var lastSettings: AppSettings?
 
     static var appSupportURL: URL {
@@ -25,6 +26,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Latency.logLaunch("Launch: didFinishLaunching entered")
         NSApp.setActivationPolicy(.accessory)
         configureMenu()
         model.onStartStop = { [weak self] in self?.controller.toggleFromUI() }
@@ -42,15 +44,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ]
         syncLaunchAtLogin()
         startHotkeys()
+        // Build the overlay window and the audio objects now, so the first shortcut press is as fast as later ones.
+        controller.prewarm()
         requestPermissionsIfNeeded()
+        // Each refresh is four round trips to the system's privacy service, on the main thread. The dashboard is
+        // the only thing that shows the result, and opening it refreshes too, so poll fast only while it is visible.
         permissionTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.model.refreshPermissions() }
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.permissionTick += 1
+                let dashboardVisible = self.dashboardWindow?.isVisible ?? false
+                if dashboardVisible || self.permissionTick % 5 == 0 { self.model.refreshPermissions() }
+            }
         }
         let needsSetup = !SystemPermission.accessibilityTrusted || !SystemPermission.inputMonitoringGranted || !SystemPermission.microphoneGranted
         if !UserDefaults.standard.bool(forKey: "hasCompletedOnboarding") || needsSetup {
             showDashboard()
             UserDefaults.standard.set(true, forKey: "hasCompletedOnboarding")
         }
+        Latency.logLaunch("Launch: ready (menu bar item, shortcut listener)")
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -63,7 +75,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hotkeys.onEvent = { [weak self] event in
             guard let self else { return }
             switch event {
-            case .holdDown(let command): self.controller.triggerDown(commandModifierHeld: command)
+            case .holdDown(let command): Latency.logEventLag(self.hotkeys.lastEventLag, key: "Trigger"); self.controller.triggerDown(commandModifierHeld: command)
             case .holdUp: self.controller.triggerUp()
             case .commandUpgrade: self.controller.commandModifierChanged(true)
             case .holdAborted: self.controller.otherKeyPressed()

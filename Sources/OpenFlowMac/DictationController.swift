@@ -17,6 +17,8 @@ final class DictationController {
         var generation: Int
         /// Set when the recording stopped because it reached the length limit.
         var capNote: String?
+        /// The front-app context is read in the background while the user speaks; this resolves it.
+        var contextTask: Task<AppContext?, Never>?
     }
 
     /// What is needed to run a failed take again. The audio itself lives in `FailedTakeStore`.
@@ -88,6 +90,9 @@ final class DictationController {
         }
         // Learn from edits the user makes to text OpenFlow inserted (see CorrectionWatcher).
         watcher.onCorrections = { [weak self] corrections in self?.model.learnCorrections(corrections) }
+        recorder.onFirstAudio = { [weak self] in
+            MainActor.assumeIsolated { self?.microphoneDelivered() }
+        }
         recorder.onCapReached = { [weak self] in
             MainActor.assumeIsolated { self?.recordingReachedCap() }
         }
@@ -104,6 +109,13 @@ final class DictationController {
     }
 
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+
+    /// Called once at launch: creates the overlay window and the audio engine objects without showing or recording.
+    func prewarm() {
+        overlay.prewarm()
+        recorder.prewarm()
+    }
 
     // MARK: Shortcut events
 
@@ -126,6 +138,7 @@ final class DictationController {
             processingTask?.cancel()
             processingTask = nil
             recorder.cancel()
+            contextTask?.cancel(); contextTask = nil
             discardRetry()
             finishVisuals(state: .error("Cancelled"), status: "Cancelled")
             return
@@ -252,7 +265,7 @@ final class DictationController {
         case .lock:
             overlay.update(.locked)
             model.stateText = "Hands-free — press the shortcut again to finish, Esc to cancel"
-            playStartSoundIfNeeded()
+            if feedbackWork != nil { feedbackWork?.cancel(); soundDelayElapsed() }
         case .scheduleTapCheck:
             let window = machine.doubleTapWindow
             DispatchQueue.main.asyncAfter(deadline: .now() + window + 0.01) { [weak self] in
@@ -268,6 +281,8 @@ final class DictationController {
 
     private func startRecording(command: Bool) {
         guard stage == .idle else { return }
+        contextTask?.cancel()
+        Latency.begin("Dictation start requested")
         if SystemPermission.microphoneUndetermined {
             machine.reset()
             SystemPermission.requestMicrophone { _ in
@@ -277,49 +292,127 @@ final class DictationController {
             return
         }
         let settings = model.settings
-        if let front = NSWorkspace.shared.frontmostApplication, front.bundleIdentifier != Bundle.main.bundleIdentifier {
+        let front = NSWorkspace.shared.frontmostApplication
+        if let front, front.bundleIdentifier != Bundle.main.bundleIdentifier {
             targetPID = front.processIdentifier
             lastExternalPID = front.processIdentifier
         } else {
             targetPID = lastExternalPID
         }
         commandMode = command && settings.commandModeEnabled
-        // Learn from any edit to the previous dictation before this one starts.
-        watcher.finalizeNow()
         do {
-            // The microphone starts first. Reading the destination app through Accessibility can take several hundred
-            // milliseconds in Electron apps such as VS Code, and the first words would be lost while it ran.
-            try recorder.start()
+            try recorder.preflight()
         } catch {
             machine.reset()
-            model.stateText = error.localizedDescription
-            overlay.show(.error(shortMessage(error.localizedDescription)))
-            overlay.hide(after: 2.5)
-            if case RecorderError.microphoneDenied = error { model.requestDashboard?() }
+            reportStartFailure(error)
             return
         }
-        let wantsSelection = commandMode || (settings.contextAwareness && settings.useSelectedTextAsContext)
-        context = settings.contextAwareness || commandMode ? FrontmostContext.capture(includeSelection: wantsSelection) : nil
-        commandSelection = commandMode ? context?.selectedText : nil
-        // A newer take replaces any kept recording from an earlier failure.
-        discardRetry()
+
+        // 1. Show the overlay straight away. Nothing slow runs before it: the microphone, the front-app context and
+        //    the check of the previous edit all happen after it, off the main thread or one turn later.
         generation += 1
+        let gen = generation
         stage = .listening
         model.isRecording = true
         model.stateText = commandMode ? "Command mode — say how to change the selected text" : "Listening…"
+        micReady = false
+        soundDue = false
         overlay.model.hint = cancelHint
         overlay.beginListening(commandMode ? .command : .listening)
-        // Delay the start sound so quick accidental taps stay silent.
+        Latency.mark("Overlay shown")
+
+        // 2. Start the microphone on the audio queue. Starting it can block for a long time (a Bluetooth headset
+        //    switching to its microphone takes a second or more) and used to freeze the whole app while it did.
+        recorder.start { [weak self] result in
+            guard let self, self.generation == gen else { return }
+            switch result {
+            case .success: Latency.mark("Microphone engine started")
+            case .failure(let error): self.microphoneFailedToStart(error)
+            }
+        }
+
+        // 3. Read where the user is typing in the background. It is only needed once they stop talking.
+        context = nil
+        commandSelection = nil
+        if settings.contextAwareness || commandMode {
+            let wantsSelection = commandMode || settings.useSelectedTextAsContext
+            let pid = front?.processIdentifier
+            let bundleID = front?.bundleIdentifier
+            let name = front?.localizedName
+            contextTask = Task.detached(priority: .userInitiated) {
+                let result = FrontmostContext.capture(pid: pid, bundleID: bundleID, appName: name, includeSelection: wantsSelection)
+                Latency.mark("Front app context read (background)")
+                return result
+            }
+        } else {
+            contextTask = nil
+        }
+
+        // 4. Housekeeping that used to delay the start: learn from edits to the previous dictation, and drop a kept
+        //    failed recording. One runloop turn later, after the overlay has been drawn.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.watcher.finalizeNow()
+            if self.generation == gen { self.discardRetry() }
+            Latency.mark("Previous edit checked")
+        }
+
+        // The start sound waits a moment so quick accidental taps stay silent, and for the microphone to deliver
+        // audio, so it never invites the user to talk before anything is being recorded.
         let work = DispatchWorkItem { [weak self] in
-            MainActor.assumeIsolated { self?.playStartSoundIfNeeded() }
+            MainActor.assumeIsolated { self?.soundDelayElapsed() }
         }
         feedbackWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
     }
 
-    private func playStartSoundIfNeeded() {
+    private var micReady = false
+    private var soundDue = false
+    private var contextTask: Task<AppContext?, Never>?
+
+    private func reportStartFailure(_ error: Error) {
+        model.stateText = error.localizedDescription
+        overlay.show(.error(shortMessage(error.localizedDescription)))
+        overlay.hide(after: 2.5)
+        if case RecorderError.microphoneDenied = error { model.requestDashboard?() }
+    }
+
+    /// The engine could not start (no microphone, permission revoked, device went away).
+    private func microphoneFailedToStart(_ error: Error) {
+        guard stage == .listening || (stage == .transcribing && tailWork != nil) else { return }
+        feedbackWork?.cancel(); feedbackWork = nil
+        tailWork?.cancel(); tailWork = nil
+        recorder.cancel()
+        contextTask?.cancel(); contextTask = nil
+        machine.reset()
+        stage = .idle
+        model.isRecording = false
+        reportStartFailure(error)
+    }
+
+    private func soundDelayElapsed() {
         guard feedbackWork != nil, stage == .listening else { return }
         feedbackWork = nil
+        soundDue = true
+        if micReady {
+            playStartSoundIfNeeded()
+        } else {
+            // A slow microphone (often a Bluetooth headset): say so instead of looking frozen.
+            overlay.model.hint = "Starting microphone…"
+        }
+    }
+
+    /// The first audio from the microphone arrived: it is now really recording.
+    private func microphoneDelivered() {
+        guard stage == .listening else { return }
+        micReady = true
+        overlay.model.hint = cancelHint
+        if soundDue { playStartSoundIfNeeded() }
+    }
+
+    private func playStartSoundIfNeeded() {
+        guard soundDue, stage == .listening else { return }
+        soundDue = false
         if model.settings.soundEnabled { NSSound(named: "Tink")?.play() }
     }
 
@@ -327,6 +420,7 @@ final class DictationController {
         guard stage == .listening else { return }
         feedbackWork?.cancel(); feedbackWork = nil
         recorder.cancel()
+        contextTask?.cancel(); contextTask = nil
         stage = .idle
         model.isRecording = false
         model.stateText = status
@@ -369,7 +463,15 @@ final class DictationController {
     }
 
     private func captureAndTranscribe() {
-        let audio = recorder.stop()
+        let gen = generation
+        // Stopping and encoding happen on the audio queue; the result comes back here.
+        recorder.stop { [weak self] audio in
+            guard let self, self.generation == gen, self.stage == .transcribing else { return }
+            self.finishCapture(audio)
+        }
+    }
+
+    private func finishCapture(_ audio: RecordedAudio) {
         model.isRecording = false
         guard audio.duration >= Self.minimumDuration else {
             stage = .idle
@@ -394,9 +496,10 @@ final class DictationController {
             ? "Reached the \(Int(AudioRecorder.maxDuration / 60))-minute limit, so only the first \(Int(AudioRecorder.maxDuration / 60)) minutes were transcribed."
             : nil
         let take = Take(
-            audio: audio, isCommand: commandMode, selection: commandSelection, context: context,
-            targetPID: targetPID, generation: generation, capNote: capNote
+            audio: audio, isCommand: commandMode, selection: nil, context: nil,
+            targetPID: targetPID, generation: generation, capNote: capNote, contextTask: contextTask
         )
+        contextTask = nil
         overlay.update(.processing(audio.hitCap ? "Time limit reached — transcribing…" : transcribingText))
         beginProcessing(take)
     }
@@ -411,6 +514,12 @@ final class DictationController {
         processingTask = Task { [weak self] in
             guard let self else { return }
             var take = take
+            if let contextTask = take.contextTask {
+                take.context = await contextTask.value
+                take.contextTask = nil
+                if take.isCommand { take.selection = take.context?.selectedText }
+                guard self.alive(take.generation) else { return }
+            }
             if take.isCommand, take.selection == nil {
                 take.selection = await self.inserter.copySelection()
                 guard self.alive(take.generation) else { return }

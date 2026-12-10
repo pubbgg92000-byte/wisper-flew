@@ -14,7 +14,7 @@ This is an independent implementation. It is not affiliated with or endorsed by 
 - **Learns as you speak.** The **Learned** tab lists words OpenFlow picked up: corrections you made to inserted text (in apps that expose their text to Accessibility; a fix is replaced automatically after you make it once or twice, your choice), and names or technical terms you use often. Approve, remove or add words yourself, or press *Improve with AI* to have your cleanup model suggest vocabulary from recent dictations (user-triggered, suggestions stay unused until approved). Everything is stored locally in `settings.json`.
 - **Dictionary and snippets.** Preferred spellings are used by both the speech model and the cleanup model. Snippet trigger phrases expand to your saved text exactly as written.
 - **Reliable insertion.** OpenFlow pastes with ⌘V and then **restores your previous clipboard**. Without Accessibility, the text stays on the clipboard and OpenFlow tells you why.
-- **Floating pill.** A live waveform shows while recording, followed by the processing state.
+- **Floating pill.** A live waveform shows while recording, followed by the processing state. It appears the instant you press the shortcut; the microphone starts in the background, and a slow microphone (typically a Bluetooth headset switching to its mic) shows "Starting microphone…" until it is really recording.
 - **History.** Both the raw and the cleaned text are kept, along with the app and the engine used. History is local, searchable, and can be cleared.
 - **Apple on-device fallback.** With no API key, or when the cloud fails, OpenFlow uses strictly on-device Apple Speech.
 - **API keys stay in the macOS Keychain.** Keys are never written to settings files, UserDefaults, or logs.
@@ -106,3 +106,13 @@ Layout:
 - `Sources/OpenFlowMac`: the macOS integration. `AppDelegate` and `DictationController` orchestrate; `HotkeyMonitor` is the CGEventTap; then `AudioRecorder`, `AppleSpeechTranscriber`, `TextInserter`, `FrontmostContext`, `KeychainStore`, `OverlayPanel`, and the SwiftUI dashboard (`HomeView`, `AISettingsView`, `DashboardView`).
 
 See [PRD.md](PRD.md) for the product definition and roadmap.
+
+## Measuring responsiveness
+
+OpenFlow logs timings (labels and milliseconds only, never audio or text):
+
+```bash
+log show --last 5m --style compact --predicate 'subsystem == "dev.openflow.mac" AND category == "latency"'
+```
+
+You will see the launch time, how long after the key press the overlay appeared, when the microphone started delivering audio, and a warning-style line showing how long each shortcut press waited for the main thread.

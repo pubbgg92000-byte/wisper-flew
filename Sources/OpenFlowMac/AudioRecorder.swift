@@ -36,6 +36,14 @@ final class AudioRecorder: @unchecked Sendable {
     /// Called once on the main queue when the recording reaches `maxDuration`. Nothing more is captured after that;
     /// the owner should stop and transcribe what was kept.
     var onCapReached: (() -> Void)?
+    /// Called once on the main queue when the first microphone audio of a recording arrives. A Bluetooth headset can
+    /// take over a second to switch to its microphone, so the overlay shows "starting" until this fires.
+    var onFirstAudio: (() -> Void)?
+
+    /// Every engine start/stop runs here, off the main thread: starting a microphone can block for 100 ms to over a
+    /// second (a Bluetooth headset switching profile), and the main thread must stay free to draw the overlay and
+    /// to receive the shortcut's key-up.
+    private let audioQueue = DispatchQueue(label: "dev.openflow.audio", qos: .userInitiated)
 
     private var engine: AVAudioEngine?
     private let target = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: Double(AudioRecorder.sampleRate), channels: 1, interleaved: true)!
@@ -45,14 +53,45 @@ final class AudioRecorder: @unchecked Sendable {
     private var startedAt = Date()
     private var firstBufferAt: Date?
     private let lock = NSLock()
-    /// Identifies the current recording so a late main-queue callback from an older one is ignored.
-    private var session = 0
 
     var isRunning: Bool { engine?.isRunning ?? false }
 
-    func start() throws {
+    /// Throws when the microphone permission is missing. Cheap; safe to call on the main thread.
+    func preflight() throws {
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { throw RecorderError.microphoneDenied }
-        cancel()
+    }
+
+    /// Starts recording without blocking the caller. `completion` runs on the main queue once the engine is running
+    /// (or failed). Audio starts arriving shortly after; `onFirstAudio` marks that moment.
+    func start(completion: @escaping (Result<Void, Error>) -> Void) {
+        do { try preflight() } catch { completion(.failure(error)); return }
+        let token = nextSession()
+        audioQueue.async { [self] in
+            guard currentSession == token else { DispatchQueue.main.async { completion(.success(())) }; return }
+            let result = Result { try startEngine(token: token) }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    /// Creates the audio engine's hardware objects ahead of the first recording so the first shortcut press is as
+    /// quick as later ones. Opens no microphone and shows no indicator.
+    func prewarm() {
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
+        audioQueue.async {
+            let engine = AVAudioEngine()
+            _ = engine.inputNode.outputFormat(forBus: 0)
+            engine.prepare()
+        }
+    }
+
+    private var sessionValue = 0
+    private var currentSession: Int { lock.withLock { sessionValue } }
+    /// Invalidates callbacks of any earlier recording and returns the id of the new one.
+    private func nextSession() -> Int { lock.withLock { sessionValue += 1; return sessionValue } }
+    private func isCurrent(_ id: Int) -> Bool { currentSession == id }
+
+    private func startEngine(token: Int) throws {
+        stopEngineLocked()
         let engine = AVAudioEngine()
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
@@ -66,18 +105,25 @@ final class AudioRecorder: @unchecked Sendable {
             startedAt = Date()
             firstBufferAt = nil
         }
-        session += 1
-        let currentSession = session
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
-            self?.process(buffer, converter: converter, session: currentSession)
+            self?.process(buffer, converter: converter, session: token)
         }
         engine.prepare()
         try engine.start()
         self.engine = engine
     }
 
-    func stop() -> RecordedAudio {
-        session += 1
+    /// Stops recording and hands back the audio on the main queue. Nothing here blocks the main thread: the engine
+    /// shutdown, the quiet-speech boost and the WAV encoding all happen on the audio queue.
+    func stop(completion: @escaping (RecordedAudio) -> Void) {
+        _ = nextSession()
+        audioQueue.async { [self] in
+            let audio = stopAndCollect()
+            DispatchQueue.main.async { completion(audio) }
+        }
+    }
+
+    private func stopAndCollect() -> RecordedAudio {
         if let engine {
             engine.inputNode.removeTap(onBus: 0)
             if engine.isRunning { engine.stop() }
@@ -102,13 +148,16 @@ final class AudioRecorder: @unchecked Sendable {
         )
     }
 
+    /// Discards the recording. Returns immediately; the engine is shut down on the audio queue.
     func cancel() {
-        stopEngine()
-        lock.withLock { accumulator.reset(); peak = 0 }
+        _ = nextSession()
+        audioQueue.async { [self] in
+            stopEngineLocked()
+            lock.withLock { accumulator.reset(); peak = 0 }
+        }
     }
 
-    private func stopEngine() {
-        session += 1
+    private func stopEngineLocked() {
         guard let engine else { return }
         engine.inputNode.removeTap(onBus: 0)
         if engine.isRunning { engine.stop() }
@@ -156,20 +205,27 @@ final class AudioRecorder: @unchecked Sendable {
         let chunk = UnsafeBufferPointer(start: data, count: count)
         let reading = AudioMeter.measure(chunk)
         let result = lock.withLock { () -> SampleAccumulator.AppendResult in
-            if firstBufferAt == nil { firstBufferAt = Date() }
+            if firstBufferAt == nil {
+                firstBufferAt = Date()
+                Latency.mark("First microphone audio arrived")
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.isCurrent(session) else { return }
+                    self.onFirstAudio?()
+                }
+            }
             peak = max(peak, reading.peak)
             return accumulator.append(chunk)
         }
         if result.accepted > 0 {
             let level = reading.level
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.session == session else { return }
+                guard let self, self.isCurrent(session) else { return }
                 self.onLevel?(level)
             }
         }
         if result.becameFull {
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.session == session else { return }
+                guard let self, self.isCurrent(session) else { return }
                 self.onCapReached?()
             }
         }
