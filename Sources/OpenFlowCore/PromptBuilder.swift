@@ -20,6 +20,7 @@ public enum PromptBuilder {
         lines.append("- Output only the final text. No preamble, no quotes, no tags, no explanations, no markdown code fences.")
         lines.append("- Keep the speaker's meaning, intent, point of view and language. Do not translate\(languageName.map { "; the expected language is \($0), but keep any language the speaker actually used" } ?? "").")
         lines.append("- If the dictation is empty or only filler sounds, output nothing.")
+        lines.append("- Numbers, codes and identifiers are exact: never change, drop, split, merge, round or reorder digits, versions, IDs, ports, hostnames, regions, file names or product codes (for example S3, EC2, 207, us-east-1, v2.4.1). Do not guess what a code or acronym means or \"fix\" it into a common word. If a token is unclear, leave it exactly as transcribed.")
         switch level {
         case .none:
             break
@@ -46,7 +47,7 @@ public enum PromptBuilder {
         let terms = dictionaryTerms.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         if !terms.isEmpty {
             lines.append("")
-            lines.append("Preferred spellings (use exactly when these words are meant): \(terms.prefix(80).joined(separator: ", ")).")
+            lines.append("Preferred spellings (use exactly when these words are meant): \(terms.prefix(120).joined(separator: ", ")).")
         }
         if hasSnippetTokens {
             lines.append("")
@@ -62,7 +63,7 @@ public enum PromptBuilder {
         case .formal:
             return "an email or document. Use complete, well-punctuated sentences and a clear, professional tone. If the speaker dictated a greeting or sign-off, put each on its own line."
         case .code:
-            return "a code editor or terminal. Preserve code identifiers, file names, commands, flags and symbols exactly; write identifiers in the casing the speaker indicates (camelCase, snake_case, PascalCase, kebab-case) when they say so; spoken symbols like \"dot\", \"underscore\", \"dash\", \"slash\", \"open paren\" become the characters when clearly meant as code. Add no extra prose, no markdown and no explanations."
+            return "a code editor or terminal. Write spoken numbers as digits (\"slot three\" becomes slot 3, \"two oh seven\" becomes 207). Preserve code identifiers, file names, commands, flags and symbols exactly; write identifiers in the casing the speaker indicates (camelCase, snake_case, PascalCase, kebab-case) when they say so; spoken symbols like \"dot\", \"underscore\", \"dash\", \"slash\", \"open paren\" become the characters when clearly meant as code. Add no extra prose, no markdown and no explanations."
         case .neutral:
             return level == .light ? "general text." : "general text. Clear and natural."
         }

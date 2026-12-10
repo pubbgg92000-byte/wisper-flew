@@ -55,7 +55,7 @@ public enum CleanupEngine {
         let system = PromptBuilder.cleanupSystemPrompt(
             level: settings.cleanupLevel,
             style: style,
-            dictionaryTerms: PromptBuilder.dictionaryTerms(settings.dictionary),
+            dictionaryTerms: settings.spellingTerms,
             languageName: ProviderCatalog.languageName(for: settings.localeIdentifier),
             hasSnippetTokens: !protector.tokens.isEmpty
         )
@@ -68,7 +68,7 @@ public enum CleanupEngine {
     }
 
     public static func cleanup(
-        raw: String, settings: AppSettings, context: AppContext?, chat: Chat?, timeout: TimeInterval = 8
+        raw: String, settings: AppSettings, context: AppContext?, chat: Chat?, timeout: TimeInterval = 12
     ) async -> CleanupOutcome {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return CleanupOutcome(text: "", usedAI: false) }
@@ -104,7 +104,7 @@ public enum CleanupEngine {
     public static func commandMessages(instruction: String, selection: String, settings: AppSettings, context: AppContext?) -> [ChatMessage] {
         let style = settings.contextAwareness ? (context?.style ?? .neutral) : .neutral
         return [
-            ChatMessage(role: "system", content: PromptBuilder.commandSystemPrompt(style: style, dictionaryTerms: PromptBuilder.dictionaryTerms(settings.dictionary))),
+            ChatMessage(role: "system", content: PromptBuilder.commandSystemPrompt(style: style, dictionaryTerms: settings.spellingTerms)),
             ChatMessage(role: "user", content: PromptBuilder.commandUserMessage(instruction: instruction, selectedText: selection))
         ]
     }

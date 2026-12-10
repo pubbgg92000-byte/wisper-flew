@@ -20,7 +20,8 @@ public enum ProviderCatalog {
 
     public static func defaultTranscriptionModel(for provider: AIProvider) -> String {
         switch provider {
-        case .groq: "whisper-large-v3-turbo"
+        // whisper-large-v3 is the more accurate Whisper model; turbo is faster but misses more on numbers and codes.
+        case .groq: "whisper-large-v3"
         case .openAI: "gpt-4o-transcribe"
         case .appleOnDevice: "apple-on-device"
         }
@@ -37,7 +38,7 @@ public enum ProviderCatalog {
 
     public static func suggestedTranscriptionModels(for provider: AIProvider) -> [String] {
         switch provider {
-        case .groq: ["whisper-large-v3-turbo", "whisper-large-v3"]
+        case .groq: ["whisper-large-v3", "whisper-large-v3-turbo"]
         case .openAI: ["gpt-4o-transcribe", "gpt-4o-mini-transcribe", "whisper-1"]
         case .appleOnDevice: []
         }

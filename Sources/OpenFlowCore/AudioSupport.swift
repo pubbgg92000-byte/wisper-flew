@@ -2,8 +2,9 @@ import Foundation
 
 public enum RecordingLimits {
     public static let sampleRate = 16_000
-    /// A recording stops here and the controller transcribes what was kept.
-    public static let maxDuration: TimeInterval = 20 * 60
+    /// A recording stops here and the controller transcribes what was kept. 12 minutes of 16 kHz mono 16-bit WAV is
+    /// about 23 MB, which fits Groq's 25 MB upload limit; a longer recording would be rejected outright.
+    public static let maxDuration: TimeInterval = 12 * 60
     public static var maxSamples: Int { Int(maxDuration) * sampleRate }
 }
 

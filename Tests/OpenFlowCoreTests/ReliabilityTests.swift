@@ -195,10 +195,11 @@ final class AudioSupportTests: XCTestCase {
         XCTAssertTrue(accumulator.samples.isEmpty)
     }
 
-    func testRecordingCapIsTwentyMinutes() {
-        XCTAssertEqual(RecordingLimits.maxDuration, 20 * 60)
-        XCTAssertEqual(RecordingLimits.maxSamples, 20 * 60 * 16_000)
-        XCTAssertEqual(SampleAccumulator(maxSamples: RecordingLimits.maxSamples).maxSamples, 19_200_000)
+    func testRecordingCapKeepsTheUploadUnderGroqsLimit() {
+        XCTAssertEqual(RecordingLimits.maxDuration, 12 * 60)
+        XCTAssertEqual(RecordingLimits.maxSamples, 12 * 60 * 16_000)
+        // 16-bit mono WAV plus header must stay below the 25 MB upload limit.
+        XCTAssertLessThan(RecordingLimits.maxSamples * 2 + 44 + 2 * 16_000 * 2, 25 * 1_000_000)
     }
 
     func testMeterReadsIntegerSamplesInsteadOfCallingThemSilence() {

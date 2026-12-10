@@ -33,6 +33,7 @@ final class DictationController {
     private let recorder = AudioRecorder()
     private let overlay = OverlayController()
     private let inserter = TextInserter()
+    private let watcher = CorrectionWatcher()
     private let failedTakes: FailedTakeStore
     private let logger = Logger(subsystem: "dev.openflow.mac", category: "dictation")
     private var machine = HotkeyStateMachine()
@@ -85,6 +86,8 @@ final class DictationController {
         recorder.onLevel = { [weak self] level in
             MainActor.assumeIsolated { self?.overlay.push(level: level) }
         }
+        // Learn from edits the user makes to text OpenFlow inserted (see CorrectionWatcher).
+        watcher.onCorrections = { [weak self] corrections in self?.model.learnCorrections(corrections) }
         recorder.onCapReached = { [weak self] in
             MainActor.assumeIsolated { self?.recordingReachedCap() }
         }
@@ -281,10 +284,11 @@ final class DictationController {
             targetPID = lastExternalPID
         }
         commandMode = command && settings.commandModeEnabled
-        let wantsSelection = commandMode || (settings.contextAwareness && settings.useSelectedTextAsContext)
-        context = settings.contextAwareness || commandMode ? FrontmostContext.capture(includeSelection: wantsSelection) : nil
-        commandSelection = commandMode ? context?.selectedText : nil
+        // Learn from any edit to the previous dictation before this one starts.
+        watcher.finalizeNow()
         do {
+            // The microphone starts first. Reading the destination app through Accessibility can take several hundred
+            // milliseconds in Electron apps such as VS Code, and the first words would be lost while it ran.
             try recorder.start()
         } catch {
             machine.reset()
@@ -294,6 +298,9 @@ final class DictationController {
             if case RecorderError.microphoneDenied = error { model.requestDashboard?() }
             return
         }
+        let wantsSelection = commandMode || (settings.contextAwareness && settings.useSelectedTextAsContext)
+        context = settings.contextAwareness || commandMode ? FrontmostContext.capture(includeSelection: wantsSelection) : nil
+        commandSelection = commandMode ? context?.selectedText : nil
         // A newer take replaces any kept recording from an earlier failure.
         discardRetry()
         generation += 1
@@ -370,8 +377,17 @@ final class DictationController {
             overlay.hide()
             return
         }
+        if let latency = audio.startLatency {
+            // Timing only, never audio or text.
+            logger.notice("Microphone took \(Int(latency * 1000), privacy: .public) ms to deliver its first audio")
+        }
         guard audio.peak >= Self.silencePeak else {
             finishVisuals(state: .error("No speech detected"), status: "No speech detected — check your microphone input")
+            return
+        }
+        if let analysis = audio.analysis, analysis.isEffectivelySilent {
+            logger.notice("Dropped a clip with no speech-like audio (\(String(format: "%.2f", analysis.speechSeconds), privacy: .public) s of speech)")
+            finishVisuals(state: .error("No speech detected"), status: "No speech detected — nothing sounded like speech. Check your microphone input.")
             return
         }
         let capNote = audio.hitCap
@@ -386,7 +402,8 @@ final class DictationController {
     }
 
     private func beginProcessing(_ take: Take) {
-        let settings = model.settings
+        // Learned corrections act like Dictionary entries for this dictation.
+        let settings = model.settings.withLearnedVocabulary()
         let provider = model.effectiveProvider
         let apiKey = KeychainStore.apiKey(for: provider)
         stage = .transcribing
@@ -419,14 +436,30 @@ final class DictationController {
         do {
             if let client {
                 do {
-                    raw = try await client.transcribe(
-                        wav: audio.wav,
-                        model: settings.transcriptionModel(for: provider),
-                        language: ProviderCatalog.whisperLanguageCode(for: settings.localeIdentifier),
-                        prompt: PromptBuilder.transcriptionHint(dictionary: settings.dictionary, snippets: settings.snippets),
-                        timeout: max(20, audio.duration * 1.5)
-                    )
-                    engineParts.append("\(ProviderCatalog.displayName(for: provider)) \(settings.transcriptionModel(for: provider))")
+                    let style = settings.contextAwareness ? (take.context?.style ?? .neutral) : .neutral
+                    let prompt = WhisperPromptBuilder.build(style: style, terms: settings.hintTerms)
+                    var sttModel = settings.transcriptionModel(for: provider)
+                    let language = ProviderCatalog.whisperLanguageCode(for: settings.localeIdentifier)
+                    let timeout = max(30, audio.duration * 1.5 + 10)
+                    let result: TranscriptionResult
+                    do {
+                        result = try await client.transcribeDetailed(wav: audio.wav, model: sttModel, language: language, prompt: prompt, timeout: timeout)
+                    } catch ProviderError.http(let status, _) where status == 429 && sttModel == "whisper-large-v3" && provider == .groq {
+                        // whisper-large-v3 has a tighter per-minute limit than turbo; turbo keeps dictation working.
+                        sttModel = "whisper-large-v3-turbo"
+                        result = try await client.transcribeDetailed(wav: audio.wav, model: sttModel, language: language, prompt: prompt, timeout: timeout)
+                    }
+                    switch HallucinationFilter.evaluate(result, analysis: audio.analysis, prompt: prompt) {
+                    case .keep(let kept):
+                        raw = kept.text
+                    case .discard(let reason):
+                        guard alive(gen) else { return }
+                        logger.notice("Dropped a transcript: \(reason, privacy: .public)")
+                        discardRetry()
+                        finishVisuals(gen: gen, state: .error("No speech detected"), status: "No speech detected (\(reason)).")
+                        return
+                    }
+                    engineParts.append("\(ProviderCatalog.displayName(for: provider)) \(sttModel)")
                 } catch {
                     guard alive(gen) else { return }
                     logger.error("Cloud transcription failed: \(error.localizedDescription, privacy: .public)")
@@ -496,7 +529,7 @@ final class DictationController {
         let gen = take.generation
         var parts = engineParts
         if settings.cleanupLevel != .none, chat != nil { setStage(.refining, text: DictationStage.refining.label, gen: gen) }
-        let outcome = await CleanupEngine.cleanup(raw: raw, settings: settings, context: take.context, chat: chat, timeout: 8)
+        let outcome = await CleanupEngine.cleanup(raw: raw, settings: settings, context: take.context, chat: chat, timeout: 12)
         guard alive(gen) else { return }
         if outcome.usedAI {
             parts.append(settings.cleanupModel(for: provider))
@@ -530,6 +563,13 @@ final class DictationController {
         guard outcome != .cancelled, generation == gen else { return }
         model.rememberLastTranscript(text)
         await model.appendHistory(raw: raw, cleaned: text, appName: take.context?.appName, mode: mode, engine: engine)
+        if mode == "dictation", settings.autoLearn {
+            model.runFrequencyLearning()
+            switch outcome {
+            case .inserted, .pasted: watcher.watch(inserted: text)
+            case .copied, .cancelled: break
+            }
+        }
         if settings.soundEnabled { NSSound(named: "Pop")?.play() }
         present(outcome, mode: mode, note: note, capNote: take.capNote, gen: gen)
     }

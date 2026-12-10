@@ -71,9 +71,11 @@ final class AppModel: ObservableObject {
             loaded.shortcuts = .defaults
             UserDefaults.standard.set(true, forKey: "didAdoptFnHoldShortcut")
         }
+        // 0.12: move older settings to the accurate Whisper model and seed the vocabulary list once.
+        let migrated = SettingsMigration.apply(to: &loaded, seedTerms: Self.seedVocabulary)
         settings = loaded
         historyStore = HistoryStore(fileURL: appSupportURL.appendingPathComponent("history.json"), limit: loaded.historyLimit)
-        if migrateShortcut { saveSettings() }
+        if migrateShortcut || migrated { saveSettings() }
         refreshKeys()
         refreshPermissions()
         Task { await applyHistoryLimit() }
@@ -251,6 +253,113 @@ final class AppModel: ObservableObject {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
         stateText = "Copied to clipboard"
+    }
+
+    // MARK: Learning
+
+    /// Names and tools the first learned-word list starts with (all editable in the Learned tab).
+    static let seedVocabulary = ["Keydemand", "OpenFlow", "VS Code", "Cursor", "Codex", "Muse", "Warp", "AWS", "S3", "EC2"]
+
+    @Published var learningNote: String?
+    @Published var isImprovingVocabulary = false
+
+    /// Learns from edits the user made to inserted text. A correction needs to be seen `learnThreshold` times before it
+    /// becomes an automatic replacement; until then it only helps the speech model.
+    func learnCorrections(_ corrections: [LearnedCorrection]) {
+        guard settings.autoLearn, !corrections.isEmpty else { return }
+        var words = settings.learnedWords
+        var activated = 0
+        var noted = 0
+        for correction in corrections {
+            let before = words.first { $0.term == correction.written && $0.spoken == correction.spoken }?.status
+            if let word = LearnedVocabulary.recordCorrection(correction, threshold: settings.learnThreshold, into: &words) {
+                noted += 1
+                if word.status == .active, before != .active { activated += 1 }
+            }
+        }
+        guard noted > 0 else { return }
+        settings.learnedWords = words
+        learningNote = activated > 0
+            ? "Learned \(activated) new correction\(activated == 1 ? "" : "s") from your edits."
+            : "Noticed \(noted) edit\(noted == 1 ? "" : "s"); will learn it if you fix it again."
+    }
+
+    /// Adds technical terms and names that keep showing up in recent dictations.
+    func runFrequencyLearning() {
+        guard settings.autoLearn else { return }
+        let texts = history.filter { $0.mode != "command" }.map(\.cleanedText)
+        guard texts.count >= 3 else { return }
+        var known = Set(settings.dictionary.flatMap { [$0.spoken.lowercased(), $0.replacement.lowercased()] })
+        for word in settings.learnedWords { known.insert(word.term.lowercased()) }
+        let found = FrequencyLearner.candidates(in: texts, known: known)
+        guard !found.isEmpty else { return }
+        var words = settings.learnedWords
+        let added = LearnedVocabulary.recordFrequency(found, into: &words)
+        guard !added.isEmpty else { return }
+        settings.learnedWords = words
+        learningNote = "Learned \(added.count) word\(added.count == 1 ? "" : "s") you use often: \(added.prefix(3).map(\.term).joined(separator: ", "))."
+    }
+
+    @discardableResult
+    func addLearnedWord(_ term: String) -> Bool {
+        var words = settings.learnedWords
+        guard LearnedVocabulary.addManual(term, into: &words) else { return false }
+        settings.learnedWords = words
+        return true
+    }
+
+    func approveLearnedWord(_ id: UUID) {
+        var words = settings.learnedWords
+        LearnedVocabulary.approve(id, in: &words)
+        settings.learnedWords = words
+    }
+
+    func removeLearnedWord(_ id: UUID) {
+        var words = settings.learnedWords
+        LearnedVocabulary.remove(id, from: &words)
+        settings.learnedWords = words
+    }
+
+    /// User-triggered only: sends recent dictation text to the cleanup model and adds its vocabulary proposals as
+    /// suggestions that stay unused until approved.
+    func improveVocabularyWithAI() async {
+        let provider = effectiveProvider
+        guard provider != .appleOnDevice, let base = ProviderCatalog.baseURL(for: provider), let key = KeychainStore.apiKey(for: provider) else {
+            learningNote = "Add a Groq or OpenAI key in the AI tab first."
+            return
+        }
+        let texts = history.filter { $0.mode != "command" }.prefix(60).map(\.cleanedText)
+        guard texts.count >= 3 else {
+            learningNote = "Dictate a few times first, then try again."
+            return
+        }
+        isImprovingVocabulary = true
+        defer { isImprovingVocabulary = false }
+        let sample = String(texts.joined(separator: "\n").prefix(6000))
+        let known = settings.spellingTerms.prefix(150).joined(separator: ", ")
+        let messages = [
+            ChatMessage(role: "system", content: "You help a speech-to-text tool spell the user's own vocabulary. From the dictated transcripts, list names, product names, tools, acronyms and technical terms that a speech recognizer could easily mishear and whose correct spelling is clear from the text. Skip ordinary English words and anything already known. Reply with ONLY a JSON array of at most 25 strings, no commentary."),
+            ChatMessage(role: "user", content: "Already known: \(known)\n\nTranscripts:\n\(sample)")
+        ]
+        do {
+            let client = OpenAICompatibleClient(baseURL: base, apiKey: key)
+            let reply = try await client.chat(model: settings.cleanupModel(for: provider), messages: messages, timeout: 30)
+            let terms = Self.parseTermList(reply)
+            var words = settings.learnedWords
+            let added = LearnedVocabulary.addSuggestions(terms, into: &words)
+            settings.learnedWords = words
+            learningNote = added > 0 ? "AI suggested \(added) word\(added == 1 ? "" : "s"). Approve the ones you want." : "No new words suggested."
+        } catch {
+            learningNote = "Could not get suggestions: \(error.localizedDescription)"
+        }
+    }
+
+    /// Reads a JSON array of strings out of a model reply, tolerating code fences and surrounding text.
+    static func parseTermList(_ reply: String) -> [String] {
+        guard let start = reply.firstIndex(of: "["), let end = reply.lastIndex(of: "]"), start < end,
+              let data = String(reply[start...end]).data(using: .utf8),
+              let array = try? JSONDecoder().decode([String].self, from: data) else { return [] }
+        return array
     }
 
     // MARK: Vocabulary

@@ -13,6 +13,8 @@ struct DashboardView: View {
                 .tabItem { Label("History", systemImage: "clock") }
             vocabulary
                 .tabItem { Label("Dictionary", systemImage: "text.book.closed") }
+            LearnedWordsView(model: model)
+                .tabItem { Label("Learned", systemImage: "brain") }
             AISettingsView(model: model)
                 .tabItem { Label("AI", systemImage: "sparkles") }
             settings

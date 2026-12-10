@@ -134,6 +134,9 @@ public struct ModifierChord: OptionSet, Sendable {
 }
 
 public struct AppSettings: Codable, Sendable, Equatable {
+    /// Bumped when a release changes defaults that existing settings files must be moved to (see `SettingsMigration`).
+    public static let currentVersion = 2
+    public var settingsVersion = AppSettings.currentVersion
     /// Locale such as "en-US", or `AppSettings.autoLanguage` to let the cloud model detect it.
     public var localeIdentifier = Locale.current.identifier
     public static let autoLanguage = "auto"
@@ -170,6 +173,13 @@ public struct AppSettings: Codable, Sendable, Equatable {
     /// Use Apple on-device speech if the cloud request fails.
     public var appleSpeechFallback = true
 
+    // Learning
+    /// Learn words from edits you make to inserted text and from terms you use often. All stored on this Mac.
+    public var autoLearn = true
+    /// How many times the same correction must be seen before it becomes an automatic replacement (1 or 2).
+    public var learnThreshold = 2
+    public var learnedWords: [LearnedWord] = []
+
     /// Legacy flag kept for older callers: true unless cleanup is off.
     public var cleanupEnabled: Bool {
         get { cleanupLevel != .none }
@@ -177,6 +187,29 @@ public struct AppSettings: Codable, Sendable, Equatable {
     }
 
     public init() {}
+
+    /// Settings with learned corrections added to the dictionary. Use this copy for transcription and cleanup.
+    public func withLearnedVocabulary() -> AppSettings {
+        var copy = self
+        copy.dictionary = LearnedVocabulary.effectiveDictionary(base: dictionary, learned: learnedWords)
+        return copy
+    }
+
+    /// Preferred spellings for the cleanup model: the Dictionary first, then active learned words.
+    public var spellingTerms: [String] {
+        var seen = Set<String>()
+        return (PromptBuilder.dictionaryTerms(dictionary) + LearnedVocabulary.spellingTerms(learned: learnedWords))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert($0.lowercased()).inserted }
+    }
+
+    /// Vocabulary for the speech model's hint: Dictionary, learned and pending words, then snippet triggers.
+    public var hintTerms: [String] {
+        var terms = dictionary.filter(\.isEnabled).map(\.replacement)
+        terms += LearnedVocabulary.hintTerms(learned: learnedWords)
+        terms += snippets.filter(\.isEnabled).map(\.trigger)
+        return terms
+    }
 
     public func transcriptionModel(for provider: AIProvider) -> String {
         switch provider {
@@ -199,7 +232,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
              cleanupEnabled, cleanupLevel, automaticPaste, restoreClipboard, soundEnabled, launchAtLogin,
              historyLimit, dictionary, snippets, provider, groqTranscriptionModel, groqCleanupModel,
              openAITranscriptionModel, openAICleanupModel, contextAwareness, useSelectedTextAsContext,
-             appleSpeechFallback
+             appleSpeechFallback, settingsVersion, autoLearn, learnThreshold, learnedWords
     }
 
     public init(from decoder: Decoder) throws {
@@ -234,6 +267,11 @@ public struct AppSettings: Codable, Sendable, Equatable {
         contextAwareness = try values.decodeIfPresent(Bool.self, forKey: .contextAwareness) ?? true
         useSelectedTextAsContext = try values.decodeIfPresent(Bool.self, forKey: .useSelectedTextAsContext) ?? false
         appleSpeechFallback = try values.decodeIfPresent(Bool.self, forKey: .appleSpeechFallback) ?? true
+        // A file without a version was written before 0.12 and still needs the one-time migration.
+        settingsVersion = try values.decodeIfPresent(Int.self, forKey: .settingsVersion) ?? 1
+        autoLearn = try values.decodeIfPresent(Bool.self, forKey: .autoLearn) ?? true
+        learnThreshold = min(2, max(1, try values.decodeIfPresent(Int.self, forKey: .learnThreshold) ?? 2))
+        learnedWords = try values.decodeIfPresent([LearnedWord].self, forKey: .learnedWords) ?? []
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -261,6 +299,29 @@ public struct AppSettings: Codable, Sendable, Equatable {
         try c.encode(contextAwareness, forKey: .contextAwareness)
         try c.encode(useSelectedTextAsContext, forKey: .useSelectedTextAsContext)
         try c.encode(appleSpeechFallback, forKey: .appleSpeechFallback)
+        try c.encode(settingsVersion, forKey: .settingsVersion)
+        try c.encode(autoLearn, forKey: .autoLearn)
+        try c.encode(learnThreshold, forKey: .learnThreshold)
+        try c.encode(learnedWords, forKey: .learnedWords)
+    }
+}
+
+/// One-time upgrades of an existing settings file to the current defaults.
+public enum SettingsMigration {
+    /// Moves settings written by an older version forward. Returns true when anything changed (so it should be saved).
+    /// - Parameter seedTerms: personal vocabulary to start the learned list with (added once, as "added by you").
+    @discardableResult
+    public static func apply(to settings: inout AppSettings, seedTerms: [String] = []) -> Bool {
+        guard settings.settingsVersion < AppSettings.currentVersion else { return false }
+        if settings.settingsVersion < 2 {
+            // 0.12: Groq's whisper-large-v3 is the default; the turbo variant misheard numbers and codes.
+            if settings.groqTranscriptionModel == "whisper-large-v3-turbo" {
+                settings.groqTranscriptionModel = ProviderCatalog.defaultTranscriptionModel(for: .groq)
+            }
+            for term in seedTerms { LearnedVocabulary.addManual(term, into: &settings.learnedWords) }
+        }
+        settings.settingsVersion = AppSettings.currentVersion
+        return true
     }
 }
 

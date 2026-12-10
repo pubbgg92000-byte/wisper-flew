@@ -44,6 +44,30 @@ enum FrontmostContext {
         return subrole == kAXSecureTextFieldSubrole
     }
 
+    /// The focused text control (outside OpenFlow, never a secure field) and its full text. Nil when the app does not
+    /// expose its text through Accessibility, which is common for Electron editors and terminals.
+    static func focusedTextSnapshot(maxLength: Int = 200_000) -> (element: AXUIElement, text: String)? {
+        guard SystemPermission.accessibilityTrusted else { return nil }
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, 0.25)
+        guard let focused: AXUIElement = copy(system, kAXFocusedUIElementAttribute) else { return nil }
+        var pid: pid_t = 0
+        AXUIElementGetPid(focused, &pid)
+        if pid == ProcessInfo.processInfo.processIdentifier { return nil }
+        AXUIElementSetMessagingTimeout(focused, 0.25)
+        if isSecure(focused) { return nil }
+        guard let text = textValue(of: focused, maxLength: maxLength) else { return nil }
+        return (focused, text)
+    }
+
+    /// Current text of a control found earlier, or nil if it no longer answers.
+    static func textValue(of element: AXUIElement, maxLength: Int = 200_000) -> String? {
+        AXUIElementSetMessagingTimeout(element, 0.25)
+        if isSecure(element) { return nil }
+        guard let text: String = copy(element, kAXValueAttribute), text.count <= maxLength else { return nil }
+        return text
+    }
+
     /// Inserts `text` at the caret in the focused text field, or replaces the current selection.
     /// Returns false for secure fields and for controls that do not accept selected text.
     static func insertIntoFocusedField(_ text: String) -> Bool {

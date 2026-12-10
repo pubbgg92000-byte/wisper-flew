@@ -9,6 +9,10 @@ struct RecordedAudio {
     let peak: Float
     /// True when the recording stopped because it reached `AudioRecorder.maxDuration`.
     var hitCap = false
+    /// Loudness and speech measurements of the original recording. Nil for a retried take.
+    var analysis: AudioAnalysis?
+    /// Seconds between starting the engine and the first microphone buffer arriving (audio before that is lost).
+    var startLatency: TimeInterval?
 }
 
 enum RecorderError: LocalizedError {
@@ -38,6 +42,8 @@ final class AudioRecorder: @unchecked Sendable {
     private var converter: AVAudioConverter?
     private var accumulator = SampleAccumulator(maxSamples: RecordingLimits.maxSamples)
     private var peak: Float = 0
+    private var startedAt = Date()
+    private var firstBufferAt: Date?
     private let lock = NSLock()
     /// Identifies the current recording so a late main-queue callback from an older one is ignored.
     private var session = 0
@@ -57,6 +63,8 @@ final class AudioRecorder: @unchecked Sendable {
             accumulator.reset()
             accumulator.reserve(Self.sampleRate * 30)
             peak = 0
+            startedAt = Date()
+            firstBufferAt = nil
         }
         session += 1
         let currentSession = session
@@ -77,15 +85,20 @@ final class AudioRecorder: @unchecked Sendable {
         }
         flushConverter()
         converter = nil
-        let (captured, hitCap, peakValue) = lock.withLock { () -> ([Int16], Bool, Float) in
+        let (captured, hitCap, peakValue, latency) = lock.withLock { () -> ([Int16], Bool, Float, TimeInterval?) in
             let drained = accumulator.drain()
-            return (drained.samples, drained.hitCap, peak)
+            return (drained.samples, drained.hitCap, peak, firstBufferAt.map { $0.timeIntervalSince(startedAt) })
         }
+        // Quiet speech is amplified and a little silence is added on both ends, so the first and last words are
+        // not cut off at the file edge. `duration` stays the length of what was actually spoken/recorded.
+        let prepared = AudioPreparer.prepare(captured)
         return RecordedAudio(
-            wav: WAVEncoder.encode(samples: captured, sampleRate: Self.sampleRate),
+            wav: WAVEncoder.encode(samples: prepared.samples, sampleRate: Self.sampleRate),
             duration: WAVEncoder.duration(sampleCount: captured.count, sampleRate: Self.sampleRate),
             peak: peakValue,
-            hitCap: hitCap
+            hitCap: hitCap,
+            analysis: prepared.analysis,
+            startLatency: latency
         )
     }
 
@@ -143,6 +156,7 @@ final class AudioRecorder: @unchecked Sendable {
         let chunk = UnsafeBufferPointer(start: data, count: count)
         let reading = AudioMeter.measure(chunk)
         let result = lock.withLock { () -> SampleAccumulator.AppendResult in
+            if firstBufferAt == nil { firstBufferAt = Date() }
             peak = max(peak, reading.peak)
             return accumulator.append(chunk)
         }

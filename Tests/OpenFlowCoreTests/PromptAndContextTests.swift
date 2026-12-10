@@ -111,7 +111,10 @@ final class PromptAndContextTests: XCTestCase {
         XCTAssertEqual(legacy.cleanupLevel, .none)
         XCTAssertEqual(legacy.triggerKey, .fn)
         XCTAssertEqual(legacy.provider, .groq)
-        XCTAssertEqual(legacy.groqTranscriptionModel, "whisper-large-v3-turbo")
+        // A file without a version predates 0.12; the model default is now the accurate whisper-large-v3.
+        XCTAssertEqual(legacy.groqTranscriptionModel, "whisper-large-v3")
+        XCTAssertEqual(legacy.settingsVersion, 1)
+        XCTAssertTrue(legacy.autoLearn)
         XCTAssertTrue(legacy.restoreClipboard)
 
         var settings = AppSettings()
