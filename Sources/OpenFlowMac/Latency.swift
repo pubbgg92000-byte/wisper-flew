@@ -14,6 +14,11 @@ enum Latency {
         logger.notice("\(label, privacy: .public) (start)")
     }
 
+    /// A line without a time offset, for events that are not part of a key-press measurement.
+    static func note(_ label: String) {
+        logger.notice("\(label, privacy: .public)")
+    }
+
     static func mark(_ label: String) {
         let ms = Double(DispatchTime.now().uptimeNanoseconds &- origin) / 1_000_000
         logger.notice("\(label, privacy: .public) +\(String(format: "%.0f", ms), privacy: .public) ms")

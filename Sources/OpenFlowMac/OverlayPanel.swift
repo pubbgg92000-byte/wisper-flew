@@ -3,6 +3,8 @@ import SwiftUI
 import OpenFlowCore
 
 enum OverlayState: Equatable {
+    /// The shortcut was pressed but the microphone is not delivering sound yet. Do not speak.
+    case starting
     case listening
     case locked
     case command
@@ -66,6 +68,12 @@ struct OverlayView: View {
 
     @ViewBuilder private var indicator: some View {
         switch model.state {
+        case .starting:
+            if reduceMotion {
+                Image(systemName: "mic.slash").foregroundStyle(.white.opacity(0.8))
+            } else {
+                ProgressView().controlSize(.small).tint(.white)
+            }
         case .listening:
             Circle().fill(Color.red).frame(width: 9, height: 9)
         case .locked:
@@ -88,6 +96,11 @@ struct OverlayView: View {
 
     @ViewBuilder private var content: some View {
         switch model.state {
+        case .starting:
+            Text("Getting microphone ready…")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.white)
+                .lineLimit(1)
         case .listening, .locked, .command:
             HStack(spacing: 8) {
                 if !reduceMotion {
@@ -144,6 +157,7 @@ struct OverlayView: View {
 
     private var trailing: String? {
         switch model.state {
+        case .starting: return "wait, then speak"
         case .listening: return model.hint
         case .locked: return "Hands-free · \(model.hint)"
         case .command: return "Command · \(model.hint)"
@@ -154,6 +168,7 @@ struct OverlayView: View {
 
     private var borderColor: Color {
         switch model.state {
+        case .starting: .gray
         case .listening: .red
         case .locked: .orange
         case .command: .purple
@@ -165,6 +180,7 @@ struct OverlayView: View {
 
     private var accessibilityText: String {
         switch model.state {
+        case .starting: "OpenFlow is getting the microphone ready. Wait before speaking."
         case .listening: "OpenFlow listening"
         case .locked: "OpenFlow listening hands-free"
         case .command: "OpenFlow command mode listening"
@@ -200,6 +216,14 @@ final class OverlayController {
         model.resetLevels()
         model.startClock()
         show(state)
+    }
+
+    /// The microphone is delivering sound: switch from "getting ready" to the listening look and restart the clock,
+    /// so the elapsed time counts from the moment the user can really be heard.
+    func becomeReady(_ state: OverlayState) {
+        model.resetLevels()
+        model.startClock()
+        update(state)
     }
 
     func freezeTimer() { model.freezeClock() }

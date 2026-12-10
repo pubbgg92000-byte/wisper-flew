@@ -180,6 +180,14 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var learnThreshold = 2
     public var learnedWords: [LearnedWord] = []
 
+    // Microphone
+    /// Keep a Bluetooth microphone open between dictations, remembering the last second or so, so the first words
+    /// are not lost while the headset switches to its microphone. Off by default: macOS shows its orange microphone
+    /// indicator the whole time and the headset's sound drops to call quality.
+    public var keepMicrophoneReady = false
+    /// Close the kept-open microphone after this many idle minutes. 0 keeps it open until OpenFlow quits.
+    public var keepMicrophoneReadyMinutes = 15
+
     /// Legacy flag kept for older callers: true unless cleanup is off.
     public var cleanupEnabled: Bool {
         get { cleanupLevel != .none }
@@ -232,7 +240,8 @@ public struct AppSettings: Codable, Sendable, Equatable {
              cleanupEnabled, cleanupLevel, automaticPaste, restoreClipboard, soundEnabled, launchAtLogin,
              historyLimit, dictionary, snippets, provider, groqTranscriptionModel, groqCleanupModel,
              openAITranscriptionModel, openAICleanupModel, contextAwareness, useSelectedTextAsContext,
-             appleSpeechFallback, settingsVersion, autoLearn, learnThreshold, learnedWords
+             appleSpeechFallback, settingsVersion, autoLearn, learnThreshold, learnedWords,
+             keepMicrophoneReady, keepMicrophoneReadyMinutes
     }
 
     public init(from decoder: Decoder) throws {
@@ -272,6 +281,8 @@ public struct AppSettings: Codable, Sendable, Equatable {
         autoLearn = try values.decodeIfPresent(Bool.self, forKey: .autoLearn) ?? true
         learnThreshold = min(2, max(1, try values.decodeIfPresent(Int.self, forKey: .learnThreshold) ?? 2))
         learnedWords = try values.decodeIfPresent([LearnedWord].self, forKey: .learnedWords) ?? []
+        keepMicrophoneReady = try values.decodeIfPresent(Bool.self, forKey: .keepMicrophoneReady) ?? false
+        keepMicrophoneReadyMinutes = max(0, try values.decodeIfPresent(Int.self, forKey: .keepMicrophoneReadyMinutes) ?? 15)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -292,6 +303,8 @@ public struct AppSettings: Codable, Sendable, Equatable {
         try c.encode(dictionary, forKey: .dictionary)
         try c.encode(snippets, forKey: .snippets)
         try c.encode(provider, forKey: .provider)
+        try c.encode(keepMicrophoneReady, forKey: .keepMicrophoneReady)
+        try c.encode(keepMicrophoneReadyMinutes, forKey: .keepMicrophoneReadyMinutes)
         try c.encode(groqTranscriptionModel, forKey: .groqTranscriptionModel)
         try c.encode(groqCleanupModel, forKey: .groqCleanupModel)
         try c.encode(openAITranscriptionModel, forKey: .openAITranscriptionModel)

@@ -98,6 +98,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             controller.resetShortcutState()
         }
         if old?.launchAtLogin != model.settings.launchAtLogin { syncLaunchAtLogin() }
+        if old?.keepMicrophoneReady != model.settings.keepMicrophoneReady
+            || old?.keepMicrophoneReadyMinutes != model.settings.keepMicrophoneReadyMinutes {
+            controller.applyMicrophoneSettings()
+        }
     }
 
     // MARK: Menu

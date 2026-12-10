@@ -29,6 +29,9 @@ final class AppModel: ObservableObject {
     @Published private(set) var accessibilityTrusted = false
     @Published private(set) var inputMonitoringGranted = false
     @Published var shortcutListenerActive = false
+    /// The default microphone, for the "Keep microphone ready" suggestion.
+    @Published private(set) var inputDeviceName: String?
+    @Published private(set) var inputIsBluetooth = false
 
     // API keys: only presence is published; the key itself stays in the Keychain.
     @Published private(set) var storedKeys: Set<AIProvider> = []
@@ -106,6 +109,9 @@ final class AppModel: ObservableObject {
         if ax != accessibilityTrusted { accessibilityTrusted = ax }
         if input != inputMonitoringGranted { inputMonitoringGranted = input }
         if ax, permissionWarning != nil { permissionWarning = nil }
+        let device = AudioInputInfo.defaultInput()
+        if device?.name != inputDeviceName { inputDeviceName = device?.name }
+        if (device?.bluetooth ?? false) != inputIsBluetooth { inputIsBluetooth = device?.bluetooth ?? false }
     }
 
     // MARK: Providers & keys

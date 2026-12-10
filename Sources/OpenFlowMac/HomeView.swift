@@ -23,6 +23,7 @@ struct HomeView: View {
                 Label(model.engineSummary, systemImage: model.effectiveProvider == .appleOnDevice ? "lock.laptopcomputer" : "cloud")
                     .font(.callout).foregroundStyle(.secondary)
 
+                if model.inputIsBluetooth && !model.settings.keepMicrophoneReady { bluetoothMicBanner }
                 if needsAttention { attentionBanner }
                 if model.settings.shortcuts.pushToTalk.modifiers.contains(.fn) && !globeOK { globeBanner }
                 permissionGrid
@@ -31,6 +32,22 @@ struct HomeView: View {
             .padding(24)
             .frame(maxWidth: .infinity)
         }
+    }
+
+    private var bluetoothMicBanner: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Your microphone is Bluetooth (\(model.inputDeviceName ?? "headset"))", systemImage: "headphones")
+                .font(.headline).foregroundStyle(.orange)
+            Text("A Bluetooth headset needs about a second to switch to its microphone, so the first words you say right after pressing the shortcut can be lost. \"Keep microphone ready\" keeps it awake between dictations. Trade-offs: the macOS orange microphone indicator stays on, and the headset's sound drops to call quality while it is open.")
+                .font(.callout)
+            HStack {
+                Button("Turn on Keep microphone ready") { model.settings.keepMicrophoneReady = true }
+                Text("It closes by itself after \(model.settings.keepMicrophoneReadyMinutes) idle minutes. Change this in Settings.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Color.orange.opacity(0.12)))
     }
 
     private var stageSymbol: String {

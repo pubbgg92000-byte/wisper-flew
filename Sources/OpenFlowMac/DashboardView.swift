@@ -24,6 +24,12 @@ struct DashboardView: View {
         .padding(12)
     }
 
+    private var microphoneNote: String {
+        var text = "A Bluetooth headset needs about a second to switch to its microphone, and what you say in that second is lost. With this on, OpenFlow keeps a Bluetooth microphone open and remembers the last second or so, so speech that starts the moment you press the shortcut is complete. Only Bluetooth microphones are kept open; other microphones start almost instantly. Trade-offs: macOS shows its orange microphone indicator the whole time it is open, the headset plays at call quality while it is open, and nothing is recorded or sent until you dictate."
+        if let name = model.inputDeviceName { text += " Current microphone: \(name)\(model.inputIsBluetooth ? " (Bluetooth)" : " (not Bluetooth, so this setting has no effect on it)")." }
+        return text
+    }
+
     // MARK: History
 
     private var history: some View {
@@ -119,6 +125,19 @@ struct DashboardView: View {
                     Button("Open Login Items Settings") { LoginItem.openSettings() }
                 }
                 Stepper("Keep \(model.settings.historyLimit) transcripts", value: $model.settings.historyLimit, in: 0...500, step: 25)
+            }
+            Section("Microphone") {
+                Toggle("Keep microphone ready (Bluetooth microphones)", isOn: $model.settings.keepMicrophoneReady)
+                if model.settings.keepMicrophoneReady {
+                    Picker("Close it after being idle for", selection: $model.settings.keepMicrophoneReadyMinutes) {
+                        Text("5 minutes").tag(5)
+                        Text("15 minutes").tag(15)
+                        Text("30 minutes").tag(30)
+                        Text("1 hour").tag(60)
+                        Text("Never (until OpenFlow quits)").tag(0)
+                    }
+                }
+                Text(microphoneNote).font(.footnote).foregroundStyle(.secondary)
             }
             Section("Privacy") {
                 Text("No OpenFlow account, server or analytics. With a Groq/OpenAI key, each recording and its transcript are sent to that provider under your own account; without a key everything stays on this Mac. History is stored locally in ~/Library/Application Support/OpenFlow. Recordings are not saved, except that one recording is kept on this Mac after a failed transcription so you can retry; it is deleted after a successful retry, when you discard or cancel, or when you start a new dictation.")

@@ -51,6 +51,63 @@ public struct SampleAccumulator: Sendable {
     }
 }
 
+/// The most recent samples, kept while the microphone is open but nobody is dictating. When dictation starts, the
+/// tail of this is put in front of the new recording, so speech that began just before (or just as) the shortcut was
+/// pressed is still there.
+public struct SampleRing: Sendable {
+    public let capacity: Int
+    private var storage: [Int16]
+    private var next = 0
+    public private(set) var count = 0
+
+    public init(capacity: Int) {
+        self.capacity = max(1, capacity)
+        storage = [Int16](repeating: 0, count: self.capacity)
+    }
+
+    public mutating func append(_ buffer: UnsafeBufferPointer<Int16>) {
+        guard !buffer.isEmpty else { return }
+        var source = buffer
+        if source.count > capacity { source = UnsafeBufferPointer(rebasing: source.suffix(capacity)) }
+        let first = min(source.count, capacity - next)
+        for i in 0..<first { storage[next + i] = source[i] }
+        let rest = source.count - first
+        for i in 0..<rest { storage[i] = source[first + i] }
+        next = (next + source.count) % capacity
+        count = min(capacity, count + source.count)
+    }
+
+    /// Up to `n` of the newest samples, oldest first.
+    public func last(_ n: Int) -> [Int16] {
+        let take = max(0, min(n, count))
+        guard take > 0 else { return [] }
+        var out = [Int16]()
+        out.reserveCapacity(take)
+        let start = (next - take + capacity * 2) % capacity
+        for i in 0..<take { out.append(storage[(start + i) % capacity]) }
+        return out
+    }
+
+    public mutating func reset() { next = 0; count = 0 }
+}
+
+/// A Bluetooth headset that is switching to its microphone delivers buffers of exact zeros for up to a second or so
+/// before real sound arrives. These helpers tell the two apart.
+public enum DigitalSilence {
+    /// True when any sample is non-zero, i.e. real microphone signal (even a quiet room is never exactly zero).
+    public static func hasSignal(_ samples: UnsafeBufferPointer<Int16>) -> Bool {
+        for sample in samples where sample != 0 { return true }
+        return false
+    }
+
+    /// Removes the leading run of exact zeros, but only when real signal follows. A clip that is entirely zeros is
+    /// left alone (it is a muted microphone, and the silence check should see it as it is).
+    public static func trimLeading(_ samples: [Int16]) -> (samples: [Int16], trimmed: Int) {
+        guard let firstSignal = samples.firstIndex(where: { $0 != 0 }), firstSignal > 0 else { return (samples, 0) }
+        return (Array(samples[firstSignal...]), firstSignal)
+    }
+}
+
 /// Peak and RMS level of converted 16-bit samples. Metering the converted output means any microphone
 /// format (float, 16-bit, 24/32-bit) is measured, instead of only buffers that expose `floatChannelData`.
 public enum AudioMeter {

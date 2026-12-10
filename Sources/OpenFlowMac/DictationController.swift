@@ -115,6 +115,13 @@ final class DictationController {
     func prewarm() {
         overlay.prewarm()
         recorder.prewarm()
+        applyMicrophoneSettings()
+    }
+
+    /// Applies "Keep microphone ready": opens or closes the kept-open microphone to match the setting.
+    func applyMicrophoneSettings() {
+        let settings = model.settings
+        recorder.configure(keepReady: settings.keepMicrophoneReady, idleMinutes: settings.keepMicrophoneReadyMinutes)
     }
 
     // MARK: Shortcut events
@@ -154,7 +161,7 @@ final class DictationController {
     func commandModifierChanged(_ held: Bool) {
         guard stage == .listening, held, model.settings.commandModeEnabled, !commandMode else { return }
         commandMode = true
-        overlay.update(machine.isLocked ? .locked : .command)
+        if micReady { overlay.update(machine.isLocked ? .locked : .command) }
         model.stateText = "Command mode — say how to change the selected text"
     }
 
@@ -166,7 +173,7 @@ final class DictationController {
             machine.startedExternally()
             startRecording(command: false)
             if stage == .listening {
-                overlay.update(.locked)
+                if micReady { overlay.update(.locked) }
                 model.stateText = "Hands-free — press the hands-free shortcut again to finish, Esc to cancel"
             }
         case .listening:
@@ -263,7 +270,7 @@ final class DictationController {
         case .cancel:
             cancelRecording(status: stage == .listening ? "Hold the shortcut to talk, or double-tap it for hands-free" : "Dictation cancelled", quiet: true)
         case .lock:
-            overlay.update(.locked)
+            if micReady { overlay.update(.locked) }
             model.stateText = "Hands-free — press the shortcut again to finish, Esc to cancel"
             if feedbackWork != nil { feedbackWork?.cancel(); soundDelayElapsed() }
         case .scheduleTapCheck:
@@ -315,18 +322,21 @@ final class DictationController {
         stage = .listening
         model.isRecording = true
         model.stateText = commandMode ? "Command mode — say how to change the selected text" : "Listening…"
-        micReady = false
+        // Already open and delivering sound ("Keep microphone ready")? Then it really is listening now. Otherwise the
+        // pill says the microphone is still getting ready; it turns to the listening look when real sound arrives.
+        micReady = recorder.isReadyNow
         soundDue = false
+        releasedBeforeReady = false
         overlay.model.hint = cancelHint
-        overlay.beginListening(commandMode ? .command : .listening)
-        Latency.mark("Overlay shown")
+        overlay.beginListening(micReady ? (commandMode ? .command : .listening) : .starting)
+        Latency.mark(micReady ? "Overlay shown (microphone already open)" : "Overlay shown (waiting for the microphone)")
 
         // 2. Start the microphone on the audio queue. Starting it can block for a long time (a Bluetooth headset
         //    switching to its microphone takes a second or more) and used to freeze the whole app while it did.
         recorder.start { [weak self] result in
             guard let self, self.generation == gen else { return }
             switch result {
-            case .success: Latency.mark("Microphone engine started")
+            case .success(let warm): Latency.mark(warm ? "Recording began from the open microphone" : "Microphone engine started")
             case .failure(let error): self.microphoneFailedToStart(error)
             }
         }
@@ -367,6 +377,8 @@ final class DictationController {
     }
 
     private var micReady = false
+    /// The shortcut was released before the microphone delivered any sound.
+    private var releasedBeforeReady = false
     private var soundDue = false
     private var contextTask: Task<AppContext?, Never>?
 
@@ -394,19 +406,21 @@ final class DictationController {
         guard feedbackWork != nil, stage == .listening else { return }
         feedbackWork = nil
         soundDue = true
-        if micReady {
-            playStartSoundIfNeeded()
-        } else {
-            // A slow microphone (often a Bluetooth headset): say so instead of looking frozen.
-            overlay.model.hint = "Starting microphone…"
-        }
+        if micReady { playStartSoundIfNeeded() }
     }
 
-    /// The first audio from the microphone arrived: it is now really recording.
+    /// Real microphone sound is arriving: it is now safe to speak. The pill turns to the listening look and the start
+    /// sound plays (a moment after the key press, so quick accidental taps stay silent).
     private func microphoneDelivered() {
         guard stage == .listening else { return }
+        let wasWaiting = !micReady
         micReady = true
         overlay.model.hint = cancelHint
+        if wasWaiting {
+            Latency.mark("Pill switched to listening")
+            let state: OverlayState = machine.isLocked ? .locked : (commandMode ? .command : .listening)
+            overlay.becomeReady(state)
+        }
         if soundDue { playStartSoundIfNeeded() }
     }
 
@@ -434,6 +448,7 @@ final class DictationController {
     private func stopAndProcess() {
         guard stage == .listening else { return }
         feedbackWork?.cancel(); feedbackWork = nil
+        releasedBeforeReady = !micReady
         // Recording has stopped as far as the user is concerned: freeze the clock and show the next stage.
         overlay.freezeTimer()
         stage = .transcribing
@@ -471,19 +486,28 @@ final class DictationController {
         }
     }
 
+    private static let notReadyMessage = "The microphone wasn't ready yet. A Bluetooth microphone needs about a second to wake: wait for the red dot before speaking, or turn on Settings → Keep microphone ready."
+
     private func finishCapture(_ audio: RecordedAudio) {
         model.isRecording = false
+        // Timing only, never audio or text.
+        logger.notice("Recording began \(audio.startedWarm ? "from an already-open microphone" : "from a cold microphone", privacy: .public); first buffer after \(Int((audio.startLatency ?? 0) * 1000), privacy: .public) ms, \(Int(audio.leadingSilence * 1000), privacy: .public) ms of digital silence removed, \(Int(audio.preRoll * 1000), privacy: .public) ms of pre-roll added")
+        let wasNotReady = releasedBeforeReady
         guard audio.duration >= Self.minimumDuration else {
+            if wasNotReady {
+                finishVisuals(state: .error("Microphone wasn't ready — wait for the red dot"), status: Self.notReadyMessage)
+                return
+            }
             stage = .idle
             model.stateText = "Too short — hold the shortcut while you speak"
             overlay.hide()
             return
         }
-        if let latency = audio.startLatency {
-            // Timing only, never audio or text.
-            logger.notice("Microphone took \(Int(latency * 1000), privacy: .public) ms to deliver its first audio")
-        }
         guard audio.peak >= Self.silencePeak else {
+            if wasNotReady {
+                finishVisuals(state: .error("Microphone wasn't ready — wait for the red dot"), status: Self.notReadyMessage)
+                return
+            }
             finishVisuals(state: .error("No speech detected"), status: "No speech detected — check your microphone input")
             return
         }
