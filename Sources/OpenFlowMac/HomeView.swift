@@ -8,14 +8,16 @@ struct HomeView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 18) {
-                Image(systemName: model.isRecording ? "waveform.circle.fill" : "waveform.circle")
+                Image(systemName: stageSymbol)
                     .font(.system(size: 60))
-                    .foregroundStyle(model.isRecording ? Color.red : Color.accentColor)
-                    .accessibilityLabel(model.isRecording ? "Recording" : "Ready")
-                Text(model.isRecording ? "Listening…" : "OpenFlow is ready").font(.largeTitle.bold())
+                    .foregroundStyle(model.stage == .listening ? Color.red : (model.stage.isBusy ? Color.orange : Color.accentColor))
+                    .accessibilityLabel(model.stage.label)
+                Text(model.stage.headline).font(.largeTitle.bold())
                 Text(model.stateText).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                Button(model.isRecording ? "Stop Dictation" : "Start Dictation") { model.onStartStop?() }
+                Button(buttonTitle) { model.onStartStop?() }
                     .buttonStyle(.borderedProminent).controlSize(.large)
+                    .disabled(model.stage.isBusy)
+                if model.retryAvailable { retryBanner }
 
                 howTo
                 Label(model.engineSummary, systemImage: model.effectiveProvider == .appleOnDevice ? "lock.laptopcomputer" : "cloud")
@@ -29,6 +31,39 @@ struct HomeView: View {
             .padding(24)
             .frame(maxWidth: .infinity)
         }
+    }
+
+    private var stageSymbol: String {
+        switch model.stage {
+        case .idle: "waveform.circle"
+        case .listening: "waveform.circle.fill"
+        case .transcribing, .refining, .inserting: "ellipsis.circle"
+        }
+    }
+
+    private var buttonTitle: String {
+        switch model.stage {
+        case .idle: "Start Dictation"
+        case .listening: "Stop Dictation"
+        case .transcribing, .refining, .inserting: model.stage.label
+        }
+    }
+
+    private var retryBanner: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("The last recording could not be transcribed", systemImage: "arrow.clockwise.circle.fill")
+                .font(.headline).foregroundStyle(.orange)
+            Text("OpenFlow kept that one recording on this Mac so you do not have to say it again. It is deleted after a successful retry, when you discard it, cancel, or start a new dictation.")
+                .font(.callout)
+            HStack {
+                Button("Retry transcription") { model.onRetry?() }
+                    .disabled(model.stage != .idle)
+                Button("Discard recording", role: .destructive) { model.onDiscardRetry?() }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: 640, alignment: .leading)
+        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
     }
 
     private var howTo: some View {

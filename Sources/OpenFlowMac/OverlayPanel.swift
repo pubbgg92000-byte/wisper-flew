@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import OpenFlowCore
 
 enum OverlayState: Equatable {
     case listening
@@ -17,6 +18,8 @@ final class OverlayModel: ObservableObject {
     @Published var levels: [CGFloat] = Array(repeating: 0.04, count: OverlayModel.barCount)
     @Published var hint: String = "Esc to cancel"
     @Published var startedAt = Date()
+    /// Set when recording stops, so the clock stops with it.
+    @Published var frozenElapsed: TimeInterval?
 
     func push(_ level: Float) {
         var next = levels
@@ -28,10 +31,21 @@ final class OverlayModel: ObservableObject {
     }
 
     func resetLevels() { levels = Array(repeating: 0.04, count: Self.barCount) }
+
+    func startClock() {
+        startedAt = Date()
+        frozenElapsed = nil
+    }
+
+    func freezeClock() {
+        guard frozenElapsed == nil else { return }
+        frozenElapsed = Date().timeIntervalSince(startedAt)
+    }
 }
 
 struct OverlayView: View {
     @ObservedObject var model: OverlayModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(spacing: 10) {
@@ -59,7 +73,12 @@ struct OverlayView: View {
         case .command:
             Image(systemName: "wand.and.stars").font(.system(size: 12, weight: .bold)).foregroundStyle(.purple)
         case .processing:
-            ProgressView().controlSize(.small).tint(.white)
+            // A spinner is continuous motion; with Reduce Motion on, show a still symbol instead.
+            if reduceMotion {
+                Image(systemName: "ellipsis").foregroundStyle(.white)
+            } else {
+                ProgressView().controlSize(.small).tint(.white)
+            }
         case .success:
             Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
         case .error:
@@ -70,16 +89,33 @@ struct OverlayView: View {
     @ViewBuilder private var content: some View {
         switch model.state {
         case .listening, .locked, .command:
-            HStack(alignment: .center, spacing: 2.5) {
-                ForEach(Array(model.levels.enumerated()), id: \.offset) { _, level in
-                    Capsule()
-                        .fill(Color.white.opacity(0.9))
-                        .frame(width: 3, height: max(3, level * 22))
+            HStack(spacing: 8) {
+                if !reduceMotion {
+                    HStack(alignment: .center, spacing: 2.5) {
+                        ForEach(Array(model.levels.enumerated()), id: \.offset) { _, level in
+                            Capsule()
+                                .fill(Color.white.opacity(0.9))
+                                .frame(width: 3, height: max(3, level * 22))
+                        }
+                    }
+                    .frame(height: 24)
+                    .animation(.linear(duration: 0.06), value: model.levels)
+                }
+                elapsedClock
+            }
+        case .processing(let text):
+            HStack(spacing: 8) {
+                Text(text)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .frame(maxWidth: 360)
+                if let frozen = model.frozenElapsed {
+                    Text(ElapsedTime.format(frozen)).monospacedDigit()
+                        .font(.system(size: 11, weight: .medium)).foregroundStyle(.white.opacity(0.6))
                 }
             }
-            .frame(height: 24)
-            .animation(.linear(duration: 0.06), value: model.levels)
-        case .processing(let text), .success(let text), .error(let text):
+        case .success(let text), .error(let text):
             Text(text)
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(.white)
@@ -88,11 +124,30 @@ struct OverlayView: View {
         }
     }
 
+    /// Elapsed recording time. Ticks once a second while listening; static once recording has stopped.
+    @ViewBuilder private var elapsedClock: some View {
+        if let frozen = model.frozenElapsed {
+            clockText(frozen)
+        } else {
+            TimelineView(.periodic(from: model.startedAt, by: 1)) { context in
+                clockText(context.date.timeIntervalSince(model.startedAt))
+            }
+        }
+    }
+
+    private func clockText(_ seconds: TimeInterval) -> some View {
+        Text(ElapsedTime.format(seconds))
+            .monospacedDigit()
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(.white)
+    }
+
     private var trailing: String? {
         switch model.state {
         case .listening: return model.hint
-        case .locked: return "Hands-free · press again to finish"
-        case .command: return "Command · speak an edit"
+        case .locked: return "Hands-free · \(model.hint)"
+        case .command: return "Command · \(model.hint)"
+        case .processing: return model.hint
         default: return nil
         }
     }
@@ -127,13 +182,25 @@ final class OverlayController {
 
     func show(_ state: OverlayState) {
         hideWork?.cancel(); hideWork = nil
-        if case .listening = state { model.resetLevels(); model.startedAt = Date() }
+        if case .listening = state { model.resetLevels(); model.startClock() }
         model.state = state
         let panel = self.panel ?? makePanel()
         self.panel = panel
         position(panel)
         panel.orderFrontRegardless()
     }
+
+    /// Shows a listening-style state and starts the elapsed clock from zero.
+    func beginListening(_ state: OverlayState) {
+        model.resetLevels()
+        model.startClock()
+        show(state)
+    }
+
+    func freezeTimer() { model.freezeClock() }
+
+    /// For stages that have no recording clock (retry, paste last).
+    func clearClock() { model.frozenElapsed = nil }
 
     func update(_ state: OverlayState) {
         guard panel != nil else { show(state); return }

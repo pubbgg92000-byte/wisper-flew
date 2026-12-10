@@ -7,6 +7,8 @@ struct RecordedAudio {
     let duration: TimeInterval
     /// Peak absolute sample value, 0...1.
     let peak: Float
+    /// True when the recording stopped because it reached `AudioRecorder.maxDuration`.
+    var hitCap = false
 }
 
 enum RecorderError: LocalizedError {
@@ -22,17 +24,23 @@ enum RecorderError: LocalizedError {
 
 /// Captures microphone audio with AVAudioEngine and keeps it in memory as 16 kHz mono 16-bit PCM.
 final class AudioRecorder: @unchecked Sendable {
-    static let sampleRate = 16_000
-    static let maxDuration: TimeInterval = 10 * 60
+    static let sampleRate = RecordingLimits.sampleRate
+    static let maxDuration = RecordingLimits.maxDuration
 
     /// Called on the main queue with a normalized level (0...1) roughly 40 times a second.
     var onLevel: ((Float) -> Void)?
+    /// Called once on the main queue when the recording reaches `maxDuration`. Nothing more is captured after that;
+    /// the owner should stop and transcribe what was kept.
+    var onCapReached: (() -> Void)?
 
     private var engine: AVAudioEngine?
     private let target = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: Double(AudioRecorder.sampleRate), channels: 1, interleaved: true)!
-    private var samples: [Int16] = []
+    private var converter: AVAudioConverter?
+    private var accumulator = SampleAccumulator(maxSamples: RecordingLimits.maxSamples)
     private var peak: Float = 0
     private let lock = NSLock()
+    /// Identifies the current recording so a late main-queue callback from an older one is ignored.
+    private var session = 0
 
     var isRunning: Bool { engine?.isRunning ?? false }
 
@@ -44,13 +52,16 @@ final class AudioRecorder: @unchecked Sendable {
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else { throw RecorderError.noInputDevice }
         guard let converter = AVAudioConverter(from: format, to: target) else { throw RecorderError.converterUnavailable }
+        self.converter = converter
         lock.withLock {
-            samples = []
-            samples.reserveCapacity(Self.sampleRate * 30)
+            accumulator.reset()
+            accumulator.reserve(Self.sampleRate * 30)
             peak = 0
         }
+        session += 1
+        let currentSession = session
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
-            self?.process(buffer, converter: converter)
+            self?.process(buffer, converter: converter, session: currentSession)
         }
         engine.prepare()
         try engine.start()
@@ -58,45 +69,59 @@ final class AudioRecorder: @unchecked Sendable {
     }
 
     func stop() -> RecordedAudio {
-        stopEngine()
-        let (captured, peakValue) = lock.withLock { (samples, peak) }
-        lock.withLock { samples = [] }
+        session += 1
+        if let engine {
+            engine.inputNode.removeTap(onBus: 0)
+            if engine.isRunning { engine.stop() }
+            self.engine = nil
+        }
+        flushConverter()
+        converter = nil
+        let (captured, hitCap, peakValue) = lock.withLock { () -> ([Int16], Bool, Float) in
+            let drained = accumulator.drain()
+            return (drained.samples, drained.hitCap, peak)
+        }
         return RecordedAudio(
             wav: WAVEncoder.encode(samples: captured, sampleRate: Self.sampleRate),
             duration: WAVEncoder.duration(sampleCount: captured.count, sampleRate: Self.sampleRate),
-            peak: peakValue
+            peak: peakValue,
+            hitCap: hitCap
         )
     }
 
     func cancel() {
         stopEngine()
-        lock.withLock { samples = []; peak = 0 }
+        lock.withLock { accumulator.reset(); peak = 0 }
     }
 
     private func stopEngine() {
+        session += 1
         guard let engine else { return }
         engine.inputNode.removeTap(onBus: 0)
         if engine.isRunning { engine.stop() }
         self.engine = nil
+        converter = nil
     }
 
-    private func process(_ buffer: AVAudioPCMBuffer, converter: AVAudioConverter) {
-        let frames = Int(buffer.frameLength)
-        if let channel = buffer.floatChannelData?[0], frames > 0 {
-            var sum: Float = 0
-            var localPeak: Float = 0
-            for i in 0..<frames {
-                let value = channel[i]
-                sum += value * value
-                localPeak = max(localPeak, abs(value))
-            }
-            let rms = sqrt(sum / Float(frames))
-            let db = 20 * log10(max(rms, 0.000_01))
-            let normalized = min(1, max(0, (db + 55) / 45))
-            lock.withLock { peak = max(peak, localPeak) }
-            if let onLevel { DispatchQueue.main.async { onLevel(normalized) } }
+    /// Pull any samples the converter was still holding so the end of the utterance is not dropped.
+    private func flushConverter() {
+        guard let converter else { return }
+        let capacity = AVAudioFrameCount(target.sampleRate * 0.25)
+        guard let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return }
+        var error: NSError?
+        let status = converter.convert(to: output, error: &error) { _, inputStatus in
+            inputStatus.pointee = .endOfStream
+            return nil
         }
+        guard status != .error, let data = output.int16ChannelData?[0] else { return }
+        let count = Int(output.frameLength)
+        guard count > 0 else { return }
+        lock.withLock { _ = accumulator.append(UnsafeBufferPointer(start: data, count: count)) }
+    }
 
+    private func process(_ buffer: AVAudioPCMBuffer, converter: AVAudioConverter, session: Int) {
+        // Once the cap is reached nothing more is kept, so nothing more is metered either.
+        if lock.withLock({ accumulator.isFull }) { return }
         let ratio = target.sampleRate / buffer.format.sampleRate
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio + 64)
         guard let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return }
@@ -113,9 +138,26 @@ final class AudioRecorder: @unchecked Sendable {
         }
         guard status != .error, let data = output.int16ChannelData?[0] else { return }
         let count = Int(output.frameLength)
-        lock.withLock {
-            guard samples.count < Int(Self.maxDuration) * Self.sampleRate else { return }
-            samples.append(contentsOf: UnsafeBufferPointer(start: data, count: count))
+        guard count > 0 else { return }
+        // Measure the converted 16-bit samples, so float, 16-bit and 32-bit microphones are all metered.
+        let chunk = UnsafeBufferPointer(start: data, count: count)
+        let reading = AudioMeter.measure(chunk)
+        let result = lock.withLock { () -> SampleAccumulator.AppendResult in
+            peak = max(peak, reading.peak)
+            return accumulator.append(chunk)
+        }
+        if result.accepted > 0 {
+            let level = reading.level
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.session == session else { return }
+                self.onLevel?(level)
+            }
+        }
+        if result.becameFull {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.session == session else { return }
+                self.onCapReached?()
+            }
         }
     }
 }
