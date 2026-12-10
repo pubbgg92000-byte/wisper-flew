@@ -178,11 +178,26 @@ public enum LearnedVocabulary {
         var result = base
         var taken = Set(base.filter(\.isEnabled).map { $0.spoken.lowercased() })
         for word in learned where word.status == .active {
-            guard let spoken = word.spoken, !spoken.isEmpty, spoken.caseInsensitiveCompare(word.term) != .orderedSame else { continue }
-            guard taken.insert(spoken.lowercased()).inserted else { continue }
-            result.append(DictionaryEntry(id: word.id, spoken: spoken, replacement: word.term))
+            if let spoken = word.spoken, !spoken.isEmpty {
+                guard spoken.caseInsensitiveCompare(word.term) != .orderedSame else { continue }
+                guard taken.insert(spoken.lowercased()).inserted else { continue }
+                result.append(DictionaryEntry(id: word.id, spoken: spoken, replacement: word.term))
+            } else if hasSignificantCasing(word.term), taken.insert(word.term.lowercased()).inserted {
+                // "s3" → "S3", "github" → "GitHub": the casing is the point of the word.
+                result.append(DictionaryEntry(id: word.id, spoken: word.term.lowercased(), replacement: word.term))
+            }
         }
         return result
+    }
+
+    /// Codes, acronyms and CamelCase names whose capitalization is never optional. Plain capitalized words ("Warp",
+    /// "Cursor") are left alone because they are also ordinary lowercase words.
+    static func hasSignificantCasing(_ term: String) -> Bool {
+        let scalars = Array(term.unicodeScalars)
+        guard scalars.count >= 2 else { return false }
+        let hasDigit = scalars.contains { CharacterSet.decimalDigits.contains($0) }
+        let innerCapital = scalars.dropFirst().contains { CharacterSet.uppercaseLetters.contains($0) }
+        return hasDigit || innerCapital
     }
 
     /// Terms for the cleanup model's "preferred spellings" list: active words only.

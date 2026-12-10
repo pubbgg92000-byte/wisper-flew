@@ -187,3 +187,13 @@ final class SettingsMigrationTests: XCTestCase {
         XCTAssertTrue(settings.dictionary.isEmpty, "the stored Dictionary is not modified")
     }
 }
+
+final class VocabularyCasingTests: XCTestCase {
+    func testCodesAndCamelCaseNamesGetTheirCasingFixedButPlainWordsDoNot() {
+        let words = ["S3", "GitHub", "VS Code", "Keydemand", "Warp"].map { LearnedWord(term: $0, source: .manual, status: .active) }
+        let dictionary = LearnedVocabulary.effectiveDictionary(base: [], learned: words)
+        XCTAssertEqual(Set(dictionary.map(\.replacement)), ["S3", "GitHub", "VS Code"])
+        let fixed = TextCleaner().applyDictionary("push it to github and check s3 in vs code, warp keydemand", dictionary: dictionary)
+        XCTAssertEqual(fixed, "push it to GitHub and check S3 in VS Code, warp keydemand")
+    }
+}
