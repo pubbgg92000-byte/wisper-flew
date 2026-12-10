@@ -296,3 +296,15 @@ A new macOS user can install OpenFlow, complete permissions, dictate into the to
 - [Official privacy statement](https://wisprflow.ai/privacy)
 - [Official terms](https://wisprflow.ai/terms-of-service)
 
+
+
+### 0.12 — Accuracy and learning (implemented, 10 Dec 2026)
+
+| Capability | Implementation |
+|---|---|
+| Accuracy | Groq default `whisper-large-v3` (turbo selectable, automatic fallback on 429); `language=en`; `verbose_json` segments; `WhisperPromptBuilder` (lead sentence + glossary from Dictionary, learned and pending words, code-context terms) kept inside a pessimistic ~190-token budget; one automatic retry on transient network/429/5xx. |
+| Audio | `AudioPreparer`: 20 ms-frame voice-activity analysis against the clip's own noise floor, gain for quiet speech (max 6x, no clipping), 0.25 s lead and 0.4 s trail silence. Microphone starts before the Accessibility context read. Recording cap 12 min (WAV < 25 MB upload limit). |
+| Silence / hallucinations | Local VAD gate before upload; `HallucinationFilter` drops known phrases ("Thank you.", "Thanks for watching") without speech behind them, `no_speech_prob`/`avg_logprob` evidence, repetition loops and prompt echoes; trims a trailing "Thank you." after real speech. |
+| Cleanup | Prompt forbids changing digits, codes and identifiers; code contexts write spoken numbers as digits; replies that stop with `finish_reason=length` are rejected (local cleanup used) instead of inserted truncated; 12 s timeout. |
+| Learning | `CorrectionWatcher` watches the focused field for up to 60 s after insertion, `EditDetector` finds what the inserted text became, `CorrectionLearner` diffs it; `LearnedVocabulary` stores corrections (pending until seen 1 or 2 times), frequency terms (`FrequencyLearner`), manual and AI-suggested words in `settings.json`. The Learned tab shows, approves and removes them. |
+| Migration | `settingsVersion` 2: existing Groq turbo setting moves to v3 once; vocabulary list seeded once. |
