@@ -10,9 +10,10 @@ let package = Package(
     ],
     targets: [
         .target(name: "OpenFlowCore"),
+        .target(name: "OpenFlowObjC"),
         .executableTarget(
             name: "OpenFlowMac",
-            dependencies: ["OpenFlowCore"],
+            dependencies: ["OpenFlowCore", "OpenFlowObjC"],
             // AppKit/AVFoundation callbacks are bridged manually onto the main actor.
             swiftSettings: [.swiftLanguageMode(.v5)],
             linkerSettings: [
@@ -24,7 +25,7 @@ let package = Package(
                 .linkedFramework("Security")
             ]
         ),
-        .testTarget(name: "OpenFlowCoreTests", dependencies: ["OpenFlowCore"])
+        .testTarget(name: "OpenFlowCoreTests", dependencies: ["OpenFlowCore", "OpenFlowObjC"])
     ]
 )
 

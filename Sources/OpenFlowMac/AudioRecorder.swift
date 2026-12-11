@@ -3,6 +3,7 @@ import AVFoundation
 import CoreAudio
 import Foundation
 import OpenFlowCore
+import OpenFlowObjC
 
 struct RecordedAudio {
     let wav: Data
@@ -413,8 +414,29 @@ final class AudioRecorder: @unchecked Sendable {
 
     // MARK: Engine (audio queue only)
 
+    /// Opens the microphone. AVAudioEngine raises Objective-C exceptions (not Swift errors) when the input device
+    /// disappears or changes format mid-setup, for example a headset switching off as you press the shortcut; those
+    /// used to abort the whole app, so they are caught here and reported as an ordinary "no microphone" failure.
     private func openEngine() throws {
+        var failure: Error?
+        var objcError: NSError?
+        let ok = OpenFlowTryObjC({
+            do { try self.openEngineUnguarded() } catch { failure = error }
+        }, &objcError)
+        if !ok {
+            lock.withLock { engineOpen = false }
+            engine = nil; converter = nil
+            Latency.note("Microphone setup failed (\(objcError?.localizedDescription ?? "audio exception")); treating as no microphone")
+            throw RecorderError.noInputDevice
+        }
+        if let failure { throw failure }
+    }
+
+    private func openEngineUnguarded() throws {
         teardownEngine()
+        // No microphone at all (headset off, nothing plugged in): do not touch the engine's input node, whose format
+        // is meaningless without a device.
+        guard AudioInputInfo.selected(uid: lock.withLock { inputUID }) != nil else { throw RecorderError.noInputDevice }
         let engine = AVAudioEngine()
         let input = engine.inputNode
         // A chosen microphone (Settings → Microphone) replaces the system default for OpenFlow only.
@@ -424,7 +446,10 @@ final class AudioRecorder: @unchecked Sendable {
         }
         openedDeviceUID = AudioInputInfo.selected(uid: lock.withLock { inputUID })?.uid
         let format = input.outputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0 else { throw RecorderError.noInputDevice }
+        let hardware = input.inputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0,
+              hardware.sampleRate > 0, hardware.channelCount > 0,
+              hardware.sampleRate == format.sampleRate, hardware.channelCount == format.channelCount else { throw RecorderError.noInputDevice }
         guard let converter = AVAudioConverter(from: format, to: target) else { throw RecorderError.converterUnavailable }
         self.converter = converter
         lock.withLock {
@@ -452,8 +477,11 @@ final class AudioRecorder: @unchecked Sendable {
     /// Stops the engine without touching the recording state.
     private func teardownEngine(flush: Bool = false) {
         guard let engine else { return }
-        engine.inputNode.removeTap(onBus: 0)
-        if engine.isRunning { engine.stop() }
+        var ignored: NSError?
+        _ = OpenFlowTryObjC({
+            engine.inputNode.removeTap(onBus: 0)
+            if engine.isRunning { engine.stop() }
+        }, &ignored)
         self.engine = nil
         if flush { flushConverter() }
         converter = nil
