@@ -135,7 +135,7 @@ public struct ModifierChord: OptionSet, Sendable {
 
 public struct AppSettings: Codable, Sendable, Equatable {
     /// Bumped when a release changes defaults that existing settings files must be moved to (see `SettingsMigration`).
-    public static let currentVersion = 2
+    public static let currentVersion = 3
     public var settingsVersion = AppSettings.currentVersion
     /// Locale such as "en-US", or `AppSettings.autoLanguage` to let the cloud model detect it.
     public var localeIdentifier = Locale.current.identifier
@@ -181,12 +181,16 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var learnedWords: [LearnedWord] = []
 
     // Microphone
-    /// Keep a Bluetooth microphone open between dictations, remembering the last second or so, so the first words
-    /// are not lost while the headset switches to its microphone. Off by default: macOS shows its orange microphone
-    /// indicator the whole time and the headset's sound drops to call quality.
-    public var keepMicrophoneReady = false
-    /// Close the kept-open microphone after this many idle minutes. 0 keeps it open until OpenFlow quits.
-    public var keepMicrophoneReadyMinutes = 15
+    /// Keep a Bluetooth microphone open between dictations, remembering the last second or so, so speech is caught
+    /// from the moment the shortcut is pressed. A Bluetooth headset otherwise needs 1–2 s to bring up its microphone
+    /// link, and everything said in that time is lost. On by default (0.14). Costs: macOS shows its orange microphone
+    /// indicator while it is open, and the headset's sound is call quality while it is open.
+    public var keepMicrophoneReady = true
+    /// Close the kept-open microphone after this many idle minutes. 0 means never while the Mac is in use; it always
+    /// closes when the screen locks or the Mac sleeps, and reopens when you are back.
+    public var keepMicrophoneReadyMinutes = 0
+    /// Unique ID of the microphone to dictate with, or nil to follow the system's default input.
+    public var inputDeviceUID: String?
 
     /// Legacy flag kept for older callers: true unless cleanup is off.
     public var cleanupEnabled: Bool {
@@ -241,7 +245,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
              historyLimit, dictionary, snippets, provider, groqTranscriptionModel, groqCleanupModel,
              openAITranscriptionModel, openAICleanupModel, contextAwareness, useSelectedTextAsContext,
              appleSpeechFallback, settingsVersion, autoLearn, learnThreshold, learnedWords,
-             keepMicrophoneReady, keepMicrophoneReadyMinutes
+             keepMicrophoneReady, keepMicrophoneReadyMinutes, inputDeviceUID
     }
 
     public init(from decoder: Decoder) throws {
@@ -281,8 +285,9 @@ public struct AppSettings: Codable, Sendable, Equatable {
         autoLearn = try values.decodeIfPresent(Bool.self, forKey: .autoLearn) ?? true
         learnThreshold = min(2, max(1, try values.decodeIfPresent(Int.self, forKey: .learnThreshold) ?? 2))
         learnedWords = try values.decodeIfPresent([LearnedWord].self, forKey: .learnedWords) ?? []
-        keepMicrophoneReady = try values.decodeIfPresent(Bool.self, forKey: .keepMicrophoneReady) ?? false
-        keepMicrophoneReadyMinutes = max(0, try values.decodeIfPresent(Int.self, forKey: .keepMicrophoneReadyMinutes) ?? 15)
+        keepMicrophoneReady = try values.decodeIfPresent(Bool.self, forKey: .keepMicrophoneReady) ?? defaults.keepMicrophoneReady
+        keepMicrophoneReadyMinutes = max(0, try values.decodeIfPresent(Int.self, forKey: .keepMicrophoneReadyMinutes) ?? defaults.keepMicrophoneReadyMinutes)
+        inputDeviceUID = try values.decodeIfPresent(String.self, forKey: .inputDeviceUID)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -305,6 +310,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         try c.encode(provider, forKey: .provider)
         try c.encode(keepMicrophoneReady, forKey: .keepMicrophoneReady)
         try c.encode(keepMicrophoneReadyMinutes, forKey: .keepMicrophoneReadyMinutes)
+        try c.encodeIfPresent(inputDeviceUID, forKey: .inputDeviceUID)
         try c.encode(groqTranscriptionModel, forKey: .groqTranscriptionModel)
         try c.encode(groqCleanupModel, forKey: .groqCleanupModel)
         try c.encode(openAITranscriptionModel, forKey: .openAITranscriptionModel)
@@ -332,6 +338,12 @@ public enum SettingsMigration {
                 settings.groqTranscriptionModel = ProviderCatalog.defaultTranscriptionModel(for: .groq)
             }
             for term in seedTerms { LearnedVocabulary.addManual(term, into: &settings.learnedWords) }
+        }
+        if settings.settingsVersion < 3 {
+            // 0.14: catch speech from the moment the shortcut is pressed. Keep a Bluetooth microphone ready, and keep it
+            // open while the Mac is in use (it closes on lock or sleep) instead of closing after 15 idle minutes.
+            settings.keepMicrophoneReady = true
+            settings.keepMicrophoneReadyMinutes = 0
         }
         settings.settingsVersion = AppSettings.currentVersion
         return true

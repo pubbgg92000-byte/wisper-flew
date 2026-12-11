@@ -121,7 +121,7 @@ final class DictationController {
     /// Applies "Keep microphone ready": opens or closes the kept-open microphone to match the setting.
     func applyMicrophoneSettings() {
         let settings = model.settings
-        recorder.configure(keepReady: settings.keepMicrophoneReady, idleMinutes: settings.keepMicrophoneReadyMinutes)
+        recorder.configure(keepReady: settings.keepMicrophoneReady, idleMinutes: settings.keepMicrophoneReadyMinutes, inputUID: settings.inputDeviceUID)
     }
 
     // MARK: Shortcut events

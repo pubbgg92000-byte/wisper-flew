@@ -65,10 +65,31 @@ final class MicrophoneStartTests: XCTestCase {
         XCTAssertEqual(prepared.analysis.gain, 1)
     }
 
-    func testOldSettingsFilesLoadWithTheMicrophoneOptionOff() throws {
+    func testMicrophoneReadyIsOnByDefaultAndStaysOpenWhileInUse() throws {
         let decoded = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
-        XCTAssertFalse(decoded.keepMicrophoneReady)
-        XCTAssertEqual(decoded.keepMicrophoneReadyMinutes, 15)
+        XCTAssertTrue(decoded.keepMicrophoneReady)
+        XCTAssertEqual(decoded.keepMicrophoneReadyMinutes, 0)
+        XCTAssertNil(decoded.inputDeviceUID)
+    }
+
+    func testVersion2SettingsAreMovedToKeepTheMicrophoneReady() throws {
+        let json = #"{"settingsVersion": 2, "keepMicrophoneReady": false, "keepMicrophoneReadyMinutes": 15}"#
+        var settings = try JSONDecoder().decode(AppSettings.self, from: Data(json.utf8))
+        XCTAssertFalse(settings.keepMicrophoneReady)
+        XCTAssertTrue(SettingsMigration.apply(to: &settings))
+        XCTAssertTrue(settings.keepMicrophoneReady)
+        XCTAssertEqual(settings.keepMicrophoneReadyMinutes, 0)
+        // Once migrated, the user's own choice sticks.
+        settings.keepMicrophoneReady = false
+        XCTAssertFalse(SettingsMigration.apply(to: &settings))
+        XCTAssertFalse(settings.keepMicrophoneReady)
+    }
+
+    func testChosenMicrophoneRoundTrips() throws {
+        var settings = AppSettings()
+        settings.inputDeviceUID = "AppleUSBAudioEngine:Blue:Yeti:1"
+        let again = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
+        XCTAssertEqual(again.inputDeviceUID, "AppleUSBAudioEngine:Blue:Yeti:1")
     }
 
     func testMicrophoneOptionRoundTrips() throws {

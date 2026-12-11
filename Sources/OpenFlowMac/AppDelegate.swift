@@ -99,7 +99,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if old?.launchAtLogin != model.settings.launchAtLogin { syncLaunchAtLogin() }
         if old?.keepMicrophoneReady != model.settings.keepMicrophoneReady
-            || old?.keepMicrophoneReadyMinutes != model.settings.keepMicrophoneReadyMinutes {
+            || old?.keepMicrophoneReadyMinutes != model.settings.keepMicrophoneReadyMinutes
+            || old?.inputDeviceUID != model.settings.inputDeviceUID {
             controller.applyMicrophoneSettings()
         }
     }

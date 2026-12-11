@@ -47,7 +47,7 @@ final class AudioRecorder: @unchecked Sendable {
     /// How much audio is remembered while the microphone is kept open.
     static let ringSeconds: TimeInterval = 1.5
     /// How much of that is put in front of a recording that starts from an already-open microphone.
-    static let preRollSeconds: TimeInterval = 0.5
+    static let preRollSeconds: TimeInterval = 0.7
     /// If a microphone never delivers real sound, stop waiting for it after this long and carry on.
     static let readyTimeout: TimeInterval = 2.5
 
@@ -92,7 +92,20 @@ final class AudioRecorder: @unchecked Sendable {
     private var preRollSamples = 0
     private var startedWarm = false
     private var keepOpen = false
-    private var idleMinutes = 15
+    private var idleMinutes = 0
+    /// The chosen microphone's unique ID, or nil for the system default.
+    private var inputUID: String?
+    /// The screen is locked or the Mac/display is asleep: the kept-open microphone is closed until the user is back.
+    private var suspended = false
+    /// When the engine last delivered a buffer (any buffer, zeros included). Used by the watchdog.
+    private var lastBufferAt: Date?
+    private var engineOpenedAt: Date?
+    /// Unique ID of the device the open engine records from (audio queue only).
+    private var openedDeviceUID: String?
+    // Audio queue only.
+    private var watchdog: DispatchSourceTimer?
+    private var deviceChangeWork: DispatchWorkItem?
+    private var deviceListeners: [(AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
 
     init() {
         let center = NotificationCenter.default
@@ -101,15 +114,87 @@ final class AudioRecorder: @unchecked Sendable {
             let changed = note.object as AnyObject?
             self.audioQueue.async { self.engineConfigurationChanged(changed) }
         })
+        // Away from the Mac (screen locked, display or Mac asleep): close the kept-open microphone. Back: reopen it.
         let workspace = NSWorkspace.shared.notificationCenter
-        observers.append(workspace.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: nil) { [weak self] _ in
-            guard let self else { return }
-            self.audioQueue.async { if !self.lock.withLock({ self.capturing }) { self.closeEngine() } }
-        })
-        observers.append(workspace.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: nil) { [weak self] _ in
-            guard let self else { return }
-            self.audioQueue.asyncAfter(deadline: .now() + 2) { self.armIfAllowed() }
-        })
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
+            observers.append(workspace.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in self?.userAway(true) })
+        }
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+            observers.append(workspace.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in self?.userAway(false) })
+        }
+        let distributed = DistributedNotificationCenter.default()
+        observers.append(distributed.addObserver(forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: nil) { [weak self] _ in self?.userAway(true) })
+        observers.append(distributed.addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: nil) { [weak self] _ in self?.userAway(false) })
+        audioQueue.async { [self] in
+            listenForDeviceChanges()
+            startWatchdog()
+        }
+    }
+
+    private func userAway(_ away: Bool) {
+        audioQueue.async { [self] in
+            lock.withLock { suspended = away }
+            if away {
+                if !lock.withLock({ capturing }) {
+                    closeEngine()
+                    Latency.note("Kept-open microphone closed: screen locked or Mac asleep")
+                }
+            } else {
+                // Give Bluetooth a moment to settle after wake/unlock, then reopen.
+                audioQueue.asyncAfter(deadline: .now() + 1.0) { [self] in armIfAllowed() }
+            }
+        }
+    }
+
+    /// The default microphone changed, or a microphone was connected or removed (a headset reconnecting): reopen the
+    /// kept-open microphone on the right device once Bluetooth has settled.
+    private func listenForDeviceChanges() {
+        for selector in [kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDevices] {
+            var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+            let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.devicesChanged() }
+            if AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, audioQueue, block) == noErr {
+                deviceListeners.append((address, block))
+            }
+        }
+    }
+
+    private func devicesChanged() {
+        deviceChangeWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.lock.withLock({ self.capturing }) else { return }
+            guard self.lock.withLock({ self.keepOpen && !self.suspended }) else { return }
+            // Opening a headset's microphone itself changes the device list; ignore changes that leave us on the
+            // right, still-running device.
+            let wanted = AudioInputInfo.selected(uid: self.lock.withLock { self.inputUID })
+            if self.lock.withLock({ self.engineOpen }), self.engine?.isRunning == true, wanted?.uid == self.openedDeviceUID { return }
+            Latency.note("Microphone devices changed: reopening the kept-open microphone")
+            self.closeEngine()
+            self.armIfAllowed()
+        }
+        deviceChangeWork = work
+        audioQueue.asyncAfter(deadline: .now() + 1.5, execute: work)
+    }
+
+    /// Every few seconds, make sure a kept-open microphone really is open and delivering audio; reopen it if not
+    /// (a headset that dropped its microphone link, an engine the system stopped, an open that failed earlier).
+    private func startWatchdog() {
+        let timer = DispatchSource.makeTimerSource(queue: audioQueue)
+        timer.schedule(deadline: .now() + 5, repeating: 5, leeway: .seconds(1))
+        timer.setEventHandler { [weak self] in self?.watchdogTick() }
+        timer.resume()
+        watchdog = timer
+    }
+
+    private func watchdogTick() {
+        let (keep, away, busy, open, last, opened) = lock.withLock { (keepOpen, suspended, capturing, engineOpen, lastBufferAt, engineOpenedAt) }
+        guard keep, !away, !busy, Self.selectedInputIsBluetooth(uid: lock.withLock { inputUID }) else { return }
+        let now = Date()
+        let running = engine?.isRunning ?? false
+        let stalled = open && running && (last.map { now.timeIntervalSince($0) > 3 } ?? (opened.map { now.timeIntervalSince($0) > 6 } ?? true))
+        guard !open || !running || stalled else { return }
+        Latency.note(stalled ? "Watchdog: kept-open microphone stopped delivering audio; reopening" : "Watchdog: microphone was not open; opening it")
+        closeEngine()
+        armIfAllowed()
     }
 
     var isRunning: Bool { lock.withLock { engineOpen } }
@@ -137,9 +222,14 @@ final class AudioRecorder: @unchecked Sendable {
 
     /// Applies the "Keep microphone ready" setting. Only Bluetooth inputs are ever kept open: other microphones start
     /// in about 100 ms and keeping them open would only light the macOS microphone indicator for nothing.
-    func configure(keepReady: Bool, idleMinutes minutes: Int) {
-        lock.withLock { keepOpen = keepReady; idleMinutes = max(0, minutes) }
+    func configure(keepReady: Bool, idleMinutes minutes: Int, inputUID uid: String?) {
+        let deviceChanged = lock.withLock { () -> Bool in
+            let changed = inputUID != uid
+            keepOpen = keepReady; idleMinutes = max(0, minutes); inputUID = uid
+            return changed
+        }
         audioQueue.async { [self] in
+            if deviceChanged, !lock.withLock({ capturing }) { closeEngine() }
             if keepReady {
                 armIfAllowed()
                 scheduleIdleClose()
@@ -150,14 +240,14 @@ final class AudioRecorder: @unchecked Sendable {
         }
     }
 
-    /// Whether the default input device is a Bluetooth one.
-    static func defaultInputIsBluetooth() -> Bool { AudioInputInfo.defaultInput()?.bluetooth ?? false }
+    /// Whether the microphone OpenFlow records from (the chosen one, else the system default) is Bluetooth.
+    static func selectedInputIsBluetooth(uid: String?) -> Bool { AudioInputInfo.selected(uid: uid)?.bluetooth ?? false }
 
     /// Opens the microphone ahead of time (audio queue only).
     private func armIfAllowed() {
-        guard lock.withLock({ keepOpen && !capturing && !engineOpen }),
+        guard lock.withLock({ keepOpen && !capturing && !engineOpen && !suspended }),
               AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
-              Self.defaultInputIsBluetooth() else { return }
+              Self.selectedInputIsBluetooth(uid: lock.withLock { inputUID }) else { return }
         do {
             try openEngine()
             Latency.note("Microphone kept open for the next dictation (Keep microphone ready)")
@@ -293,8 +383,8 @@ final class AudioRecorder: @unchecked Sendable {
     }
 
     private func shouldStayOpen() -> Bool {
-        guard lock.withLock({ keepOpen }), lock.withLock({ engineOpen }) else { return false }
-        return Self.defaultInputIsBluetooth()
+        guard lock.withLock({ keepOpen && engineOpen && !suspended }) else { return false }
+        return Self.selectedInputIsBluetooth(uid: lock.withLock { inputUID })
     }
 
     private func collect() -> RecordedAudio {
@@ -327,6 +417,12 @@ final class AudioRecorder: @unchecked Sendable {
         teardownEngine()
         let engine = AVAudioEngine()
         let input = engine.inputNode
+        // A chosen microphone (Settings → Microphone) replaces the system default for OpenFlow only.
+        if let uid = lock.withLock({ inputUID }), let device = AudioInputInfo.deviceID(forUID: uid), let unit = input.audioUnit {
+            var id = device
+            AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &id, UInt32(MemoryLayout<AudioDeviceID>.size))
+        }
+        openedDeviceUID = AudioInputInfo.selected(uid: lock.withLock { inputUID })?.uid
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else { throw RecorderError.noInputDevice }
         guard let converter = AVAudioConverter(from: format, to: target) else { throw RecorderError.converterUnavailable }
@@ -334,6 +430,8 @@ final class AudioRecorder: @unchecked Sendable {
         lock.withLock {
             signalSeen = false
             ring.reset()
+            lastBufferAt = nil
+            engineOpenedAt = Date()
         }
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
             self?.process(buffer, converter: converter)
@@ -414,6 +512,7 @@ final class AudioRecorder: @unchecked Sendable {
         let hasSignal = DigitalSilence.hasSignal(chunk)
         let outcome = lock.withLock { () -> (capturing: Bool, id: Int, accepted: Int, becameFull: Bool, signalNow: Bool) in
             if hasSignal { signalSeen = true }
+            lastBufferAt = Date()
             guard capturing else {
                 ring.append(chunk)
                 return (false, 0, 0, false, false)
@@ -448,7 +547,55 @@ final class AudioRecorder: @unchecked Sendable {
 
 /// What the Mac's default microphone is.
 enum AudioInputInfo {
-    struct Device { var name: String; var bluetooth: Bool }
+    struct Device: Identifiable, Hashable { var id: String { uid }; var uid: String; var deviceID: AudioDeviceID; var name: String; var bluetooth: Bool }
+
+    /// Every device that can record, for the microphone picker.
+    static func inputDevices() -> [Device] {
+        var size = UInt32(0)
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size) == noErr else { return [] }
+        var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &ids) == noErr else { return [] }
+        return ids.compactMap { id in inputChannels(id) > 0 ? describe(id) : nil }
+    }
+
+    static func deviceID(forUID uid: String) -> AudioDeviceID? {
+        inputDevices().first { $0.uid == uid }?.deviceID
+    }
+
+    /// The chosen microphone when it is connected, else the system default.
+    static func selected(uid: String?) -> Device? {
+        if let uid, let device = inputDevices().first(where: { $0.uid == uid }) { return device }
+        return defaultInput()
+    }
+
+    private static func inputChannels(_ device: AudioDeviceID) -> Int {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreamConfiguration, mScope: kAudioDevicePropertyScopeInput, mElement: kAudioObjectPropertyElementMain)
+        var size = UInt32(0)
+        guard AudioObjectGetPropertyDataSize(device, &address, 0, nil, &size) == noErr, size > 0 else { return 0 }
+        let raw = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { raw.deallocate() }
+        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, raw) == noErr else { return 0 }
+        let list = UnsafeMutableAudioBufferListPointer(raw.assumingMemoryBound(to: AudioBufferList.self))
+        return list.reduce(0) { $0 + Int($1.mNumberChannels) }
+    }
+
+    private static func describe(_ device: AudioDeviceID) -> Device? {
+        func string(_ selector: AudioObjectPropertySelector) -> String? {
+            var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+            var value: Unmanaged<CFString>?
+            var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+            guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &value) == noErr else { return nil }
+            return value?.takeRetainedValue() as String?
+        }
+        guard let uid = string(kAudioDevicePropertyDeviceUID) else { return nil }
+        var transport = UInt32(0)
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyTransportType, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        AudioObjectGetPropertyData(device, &address, 0, nil, &size, &transport)
+        let bluetooth = transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE
+        return Device(uid: uid, deviceID: device, name: string(kAudioObjectPropertyName) ?? "Microphone", bluetooth: bluetooth)
+    }
 
     static func defaultInput() -> Device? {
         var device = AudioDeviceID(0)
@@ -466,6 +613,6 @@ enum AudioInputInfo {
         size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
         address = AudioObjectPropertyAddress(mSelector: kAudioObjectPropertyName, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
         AudioObjectGetPropertyData(device, &address, 0, nil, &size, &name)
-        return Device(name: (name?.takeRetainedValue() as String?) ?? "Microphone", bluetooth: bluetooth)
+        return describe(device) ?? Device(uid: "", deviceID: device, name: (name?.takeRetainedValue() as String?) ?? "Microphone", bluetooth: bluetooth)
     }
 }

@@ -25,8 +25,8 @@ struct DashboardView: View {
     }
 
     private var microphoneNote: String {
-        var text = "A Bluetooth headset needs about a second to switch to its microphone, and what you say in that second is lost. With this on, OpenFlow keeps a Bluetooth microphone open and remembers the last second or so, so speech that starts the moment you press the shortcut is complete. Only Bluetooth microphones are kept open; other microphones start almost instantly. Trade-offs: macOS shows its orange microphone indicator the whole time it is open, the headset plays at call quality while it is open, and nothing is recorded or sent until you dictate."
-        if let name = model.inputDeviceName { text += " Current microphone: \(name)\(model.inputIsBluetooth ? " (Bluetooth)" : " (not Bluetooth, so this setting has no effect on it)")." }
+        var text = "A Bluetooth headset needs 1–2 seconds to switch on its microphone, and what you say in that time is lost. With this on, OpenFlow keeps a Bluetooth microphone open while you are using the Mac and remembers the last second or so, so speech that starts the moment you press the shortcut is complete. It closes when the screen locks or the Mac sleeps and reopens when you are back, and reopens by itself if the headset reconnects. Only Bluetooth microphones are kept open; wired and USB microphones start almost instantly. Trade-offs: macOS shows its orange microphone indicator while it is open, the headset plays at call quality while it is open, and nothing is recorded or sent until you dictate."
+        if let name = model.inputDeviceName { text += " Dictating with: \(name)\(model.inputIsBluetooth ? " (Bluetooth)" : " (not Bluetooth, so it does not need to be kept open)")." }
         return text
     }
 
@@ -127,6 +127,15 @@ struct DashboardView: View {
                 Stepper("Keep \(model.settings.historyLimit) transcripts", value: $model.settings.historyLimit, in: 0...500, step: 25)
             }
             Section("Microphone") {
+                Picker("Dictate with", selection: $model.settings.inputDeviceUID) {
+                    Text("System default").tag(String?.none)
+                    ForEach(model.inputDevices) { device in
+                        Text(device.name + (device.bluetooth ? " (Bluetooth)" : "")).tag(String?.some(device.uid))
+                    }
+                    if let uid = model.settings.inputDeviceUID, !model.inputDevices.contains(where: { $0.uid == uid }) {
+                        Text("Chosen microphone (not connected, using the default)").tag(String?.some(uid))
+                    }
+                }
                 Toggle("Keep microphone ready (Bluetooth microphones)", isOn: $model.settings.keepMicrophoneReady)
                 if model.settings.keepMicrophoneReady {
                     Picker("Close it after being idle for", selection: $model.settings.keepMicrophoneReadyMinutes) {
@@ -134,7 +143,7 @@ struct DashboardView: View {
                         Text("15 minutes").tag(15)
                         Text("30 minutes").tag(30)
                         Text("1 hour").tag(60)
-                        Text("Never (until OpenFlow quits)").tag(0)
+                        Text("Never while I'm using the Mac").tag(0)
                     }
                 }
                 Text(microphoneNote).font(.footnote).foregroundStyle(.secondary)

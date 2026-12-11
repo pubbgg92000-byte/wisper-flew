@@ -32,6 +32,8 @@ final class AppModel: ObservableObject {
     /// The default microphone, for the "Keep microphone ready" suggestion.
     @Published private(set) var inputDeviceName: String?
     @Published private(set) var inputIsBluetooth = false
+    /// Microphones that are connected now, for the picker in Settings.
+    @Published private(set) var inputDevices: [AudioInputInfo.Device] = []
 
     // API keys: only presence is published; the key itself stays in the Keychain.
     @Published private(set) var storedKeys: Set<AIProvider> = []
@@ -109,7 +111,9 @@ final class AppModel: ObservableObject {
         if ax != accessibilityTrusted { accessibilityTrusted = ax }
         if input != inputMonitoringGranted { inputMonitoringGranted = input }
         if ax, permissionWarning != nil { permissionWarning = nil }
-        let device = AudioInputInfo.defaultInput()
+        let devices = AudioInputInfo.inputDevices()
+        if devices != inputDevices { inputDevices = devices }
+        let device = AudioInputInfo.selected(uid: settings.inputDeviceUID)
         if device?.name != inputDeviceName { inputDeviceName = device?.name }
         if (device?.bluetooth ?? false) != inputIsBluetooth { inputIsBluetooth = device?.bluetooth ?? false }
     }
