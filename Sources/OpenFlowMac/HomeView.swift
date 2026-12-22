@@ -23,7 +23,7 @@ struct HomeView: View {
                 Label(model.engineSummary, systemImage: model.effectiveProvider == .appleOnDevice ? "lock.laptopcomputer" : "cloud")
                     .font(.callout).foregroundStyle(.secondary)
 
-                if model.inputIsBluetooth && !model.settings.keepMicrophoneReady { bluetoothMicBanner }
+                if model.inputIsSlowToStart && !model.settings.keepMicrophoneReady { bluetoothMicBanner }
                 if needsAttention { attentionBanner }
                 if model.settings.shortcuts.pushToTalk.modifiers.contains(.fn) && !globeOK { globeBanner }
                 permissionGrid
@@ -36,9 +36,9 @@ struct HomeView: View {
 
     private var bluetoothMicBanner: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Label("Your microphone is Bluetooth (\(model.inputDeviceName ?? "headset"))", systemImage: "headphones")
+            Label(model.inputIsBluetooth ? "Your microphone is Bluetooth (\(model.inputDeviceName ?? "headset"))" : "Your microphone is an iPhone (\(model.inputDeviceName ?? "iPhone"))", systemImage: model.inputIsBluetooth ? "headphones" : "iphone")
                 .font(.headline).foregroundStyle(.orange)
-            Text("A Bluetooth headset needs about a second to switch to its microphone, so the first words you say right after pressing the shortcut can be lost. \"Keep microphone ready\" keeps it awake between dictations. Trade-offs: the macOS orange microphone indicator stays on, and the headset's sound drops to call quality while it is open.")
+            Text((model.inputIsBluetooth ? "A Bluetooth headset needs about a second to switch to its microphone, so the first words you say right after pressing the shortcut can be lost. \"Keep microphone ready\" keeps it awake between dictations. Trade-offs: the macOS orange microphone indicator stays on, and the headset's sound drops to call quality while it is open." : "An iPhone used as the Mac's microphone needs about a second to start, so the first words you say right after pressing the shortcut can be lost. \"Keep microphone ready\" keeps it open between dictations. Trade-off: the macOS orange microphone indicator stays on."))
                 .font(.callout)
             HStack {
                 Button("Turn on Keep microphone ready") { model.settings.keepMicrophoneReady = true }

@@ -101,3 +101,21 @@ final class MicrophoneStartTests: XCTestCase {
         XCTAssertEqual(again.keepMicrophoneReadyMinutes, 0)
     }
 }
+
+final class MicrophoneReadinessTests: XCTestCase {
+    private func code(_ s: String) -> UInt32 { s.utf8.reduce(0) { ($0 << 8) | UInt32($1) } }
+
+    func testBluetoothAndIPhoneMicrophonesAreKeptReady() {
+        for t in ["blue", "blea", "ccwd", "ccwl"] {
+            XCTAssertTrue(MicrophoneReadiness.isSlowToStart(transport: code(t)), t)
+        }
+        XCTAssertTrue(MicrophoneReadiness.isContinuity(transport: code("ccwd")))
+        XCTAssertFalse(MicrophoneReadiness.isBluetooth(transport: code("ccwd")))
+    }
+
+    func testFastMicrophonesAreNotKeptReady() {
+        for t in ["bltn", "usb ", "virt", "grup", "airp", "pci "] {
+            XCTAssertFalse(MicrophoneReadiness.isSlowToStart(transport: code(t)), t)
+        }
+    }
+}

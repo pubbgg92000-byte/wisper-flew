@@ -188,7 +188,7 @@ final class AudioRecorder: @unchecked Sendable {
 
     private func watchdogTick() {
         let (keep, away, busy, open, last, opened) = lock.withLock { (keepOpen, suspended, capturing, engineOpen, lastBufferAt, engineOpenedAt) }
-        guard keep, !away, !busy, Self.selectedInputIsBluetooth(uid: lock.withLock { inputUID }) else { return }
+        guard keep, !away, !busy, Self.selectedInputIsSlowToStart(uid: lock.withLock { inputUID }) else { return }
         let now = Date()
         let running = engine?.isRunning ?? false
         let stalled = open && running && (last.map { now.timeIntervalSince($0) > 3 } ?? (opened.map { now.timeIntervalSince($0) > 6 } ?? true))
@@ -221,8 +221,9 @@ final class AudioRecorder: @unchecked Sendable {
 
     // MARK: Keep microphone ready
 
-    /// Applies the "Keep microphone ready" setting. Only Bluetooth inputs are ever kept open: other microphones start
-    /// in about 100 ms and keeping them open would only light the macOS microphone indicator for nothing.
+    /// Applies the "Keep microphone ready" setting. Only inputs that are slow to start are kept open: Bluetooth
+    /// headsets and an iPhone/iPad used as a microphone (Continuity, about 0.8–1.8 s to start). Wired and USB
+    /// microphones start in about 100 ms and keeping them open would only light the macOS microphone indicator for nothing.
     func configure(keepReady: Bool, idleMinutes minutes: Int, inputUID uid: String?) {
         let deviceChanged = lock.withLock { () -> Bool in
             let changed = inputUID != uid
@@ -242,16 +243,19 @@ final class AudioRecorder: @unchecked Sendable {
     }
 
     /// Whether the microphone OpenFlow records from (the chosen one, else the system default) is Bluetooth.
-    static func selectedInputIsBluetooth(uid: String?) -> Bool { AudioInputInfo.selected(uid: uid)?.bluetooth ?? false }
+    /// Whether the microphone OpenFlow records from is slow to start and so worth keeping open: a Bluetooth headset
+    /// or an iPhone/iPad used as a microphone (Continuity).
+    static func selectedInputIsSlowToStart(uid: String?) -> Bool { AudioInputInfo.selected(uid: uid)?.slowToStart ?? false }
 
     /// Opens the microphone ahead of time (audio queue only).
     private func armIfAllowed() {
         guard lock.withLock({ keepOpen && !capturing && !engineOpen && !suspended }),
               AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
-              Self.selectedInputIsBluetooth(uid: lock.withLock { inputUID }) else { return }
+              Self.selectedInputIsSlowToStart(uid: lock.withLock { inputUID }) else { return }
         do {
             try openEngine()
-            Latency.note("Microphone kept open for the next dictation (Keep microphone ready)")
+            let device = AudioInputInfo.selected(uid: lock.withLock { inputUID })
+            Latency.note("Microphone kept open for the next dictation (Keep microphone ready): \(device?.name ?? "microphone")\(device?.continuity == true ? " (iPhone/iPad)" : (device?.bluetooth == true ? " (Bluetooth)" : ""))")
             scheduleIdleClose()
         } catch {
             engine = nil
@@ -385,7 +389,7 @@ final class AudioRecorder: @unchecked Sendable {
 
     private func shouldStayOpen() -> Bool {
         guard lock.withLock({ keepOpen && engineOpen && !suspended }) else { return false }
-        return Self.selectedInputIsBluetooth(uid: lock.withLock { inputUID })
+        return Self.selectedInputIsSlowToStart(uid: lock.withLock { inputUID })
     }
 
     private func collect() -> RecordedAudio {
@@ -575,7 +579,13 @@ final class AudioRecorder: @unchecked Sendable {
 
 /// What the Mac's default microphone is.
 enum AudioInputInfo {
-    struct Device: Identifiable, Hashable { var id: String { uid }; var uid: String; var deviceID: AudioDeviceID; var name: String; var bluetooth: Bool }
+    struct Device: Identifiable, Hashable {
+        var id: String { uid }; var uid: String; var deviceID: AudioDeviceID; var name: String; var bluetooth: Bool
+        /// An iPhone or iPad used as the Mac's microphone (Continuity Camera), over USB or wirelessly.
+        var continuity: Bool = false
+        /// Slow to start, so "Keep microphone ready" keeps it open: Bluetooth headsets and Continuity (iPhone) mics.
+        var slowToStart: Bool { bluetooth || continuity }
+    }
 
     /// Every device that can record, for the microphone picker.
     static func inputDevices() -> [Device] {
@@ -621,8 +631,9 @@ enum AudioInputInfo {
         var size = UInt32(MemoryLayout<UInt32>.size)
         var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyTransportType, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
         AudioObjectGetPropertyData(device, &address, 0, nil, &size, &transport)
-        let bluetooth = transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE
-        return Device(uid: uid, deviceID: device, name: string(kAudioObjectPropertyName) ?? "Microphone", bluetooth: bluetooth)
+        let bluetooth = MicrophoneReadiness.isBluetooth(transport: transport)
+        let continuity = MicrophoneReadiness.isContinuity(transport: transport)
+        return Device(uid: uid, deviceID: device, name: string(kAudioObjectPropertyName) ?? "Microphone", bluetooth: bluetooth, continuity: continuity)
     }
 
     static func defaultInput() -> Device? {

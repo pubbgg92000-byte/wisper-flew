@@ -181,7 +181,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var learnedWords: [LearnedWord] = []
 
     // Microphone
-    /// Keep a Bluetooth microphone open between dictations, remembering the last second or so, so speech is caught
+    /// Keep a slow-starting microphone (Bluetooth, or an iPhone/iPad used as a microphone) open between dictations, remembering the last second or so, so speech is caught
     /// from the moment the shortcut is pressed. A Bluetooth headset otherwise needs 1–2 s to bring up its microphone
     /// link, and everything said in that time is lost. On by default (0.14). Costs: macOS shows its orange microphone
     /// indicator while it is open, and the headset's sound is call quality while it is open.

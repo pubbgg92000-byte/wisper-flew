@@ -32,6 +32,10 @@ final class AppModel: ObservableObject {
     /// The default microphone, for the "Keep microphone ready" suggestion.
     @Published private(set) var inputDeviceName: String?
     @Published private(set) var inputIsBluetooth = false
+    /// The microphone in use is slow to start (Bluetooth or an iPhone/iPad Continuity mic), so it benefits from being kept ready.
+    @Published private(set) var inputIsSlowToStart = false
+    /// The microphone in use is an iPhone or iPad (Continuity).
+    @Published private(set) var inputIsContinuity = false
     /// Microphones that are connected now, for the picker in Settings.
     @Published private(set) var inputDevices: [AudioInputInfo.Device] = []
 
@@ -116,6 +120,8 @@ final class AppModel: ObservableObject {
         let device = AudioInputInfo.selected(uid: settings.inputDeviceUID)
         if device?.name != inputDeviceName { inputDeviceName = device?.name }
         if (device?.bluetooth ?? false) != inputIsBluetooth { inputIsBluetooth = device?.bluetooth ?? false }
+        if (device?.slowToStart ?? false) != inputIsSlowToStart { inputIsSlowToStart = device?.slowToStart ?? false }
+        if (device?.continuity ?? false) != inputIsContinuity { inputIsContinuity = device?.continuity ?? false }
     }
 
     // MARK: Providers & keys

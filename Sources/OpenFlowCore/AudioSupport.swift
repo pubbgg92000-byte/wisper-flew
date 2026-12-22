@@ -219,3 +219,18 @@ public final class LastTranscriptStore {
         defaults.removeObject(forKey: Self.defaultsKey)
     }
 }
+
+/// Which microphone connections are slow enough to start that "Keep microphone ready" keeps them open between
+/// dictations. Takes the CoreAudio transport type of the input device (a four-character code).
+public enum MicrophoneReadiness {
+    static func fourCC(_ code: String) -> UInt32 { code.utf8.reduce(0) { ($0 << 8) | UInt32($1) } }
+    /// Bluetooth ('blue') and Bluetooth LE ('blea') headsets: 1–2 s to bring up the microphone link.
+    public static let bluetoothTransports: Set<UInt32> = [fourCC("blue"), fourCC("blea")]
+    /// An iPhone or iPad used as the Mac's microphone, over USB ('ccwd') or wirelessly ('ccwl'): about 0.8–1.8 s.
+    public static let continuityTransports: Set<UInt32> = [fourCC("ccwd"), fourCC("ccwl")]
+
+    public static func isBluetooth(transport: UInt32) -> Bool { bluetoothTransports.contains(transport) }
+    public static func isContinuity(transport: UInt32) -> Bool { continuityTransports.contains(transport) }
+    /// Built-in, USB, wired and virtual microphones start in about 100 ms and are not kept open.
+    public static func isSlowToStart(transport: UInt32) -> Bool { isBluetooth(transport: transport) || isContinuity(transport: transport) }
+}
