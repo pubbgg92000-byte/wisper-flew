@@ -212,9 +212,18 @@ final class AudioRecorder: @unchecked Sendable {
     /// quick as later ones. Opens no microphone and shows no indicator.
     func prewarm() {
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
-        audioQueue.async {
+        audioQueue.async { [self] in
+            // When "Keep microphone ready" is on, armIfAllowed() opens the real engine right away;
+            // creating a second throwaway engine can race with CoreAudio's IOThread startup.
+            guard !lock.withLock({ keepOpen || engineOpen || capturing }) else { return }
+            guard let selected = AudioInputInfo.selected(uid: lock.withLock { inputUID }) else { return }
             let engine = AVAudioEngine()
-            _ = engine.inputNode.outputFormat(forBus: 0)
+            let input = engine.inputNode
+            if let unit = input.audioUnit {
+                var id = selected.deviceID
+                AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &id, UInt32(MemoryLayout<AudioDeviceID>.size))
+            }
+            _ = input.outputFormat(forBus: 0)
             engine.prepare()
         }
     }
@@ -440,15 +449,18 @@ final class AudioRecorder: @unchecked Sendable {
         teardownEngine()
         // No microphone at all (headset off, nothing plugged in): do not touch the engine's input node, whose format
         // is meaningless without a device.
-        guard AudioInputInfo.selected(uid: lock.withLock { inputUID }) != nil else { throw RecorderError.noInputDevice }
+        guard let selected = AudioInputInfo.selected(uid: lock.withLock { inputUID }) else { throw RecorderError.noInputDevice }
         let engine = AVAudioEngine()
         let input = engine.inputNode
-        // A chosen microphone (Settings → Microphone) replaces the system default for OpenFlow only.
-        if let uid = lock.withLock({ inputUID }), let device = AudioInputInfo.deviceID(forUID: uid), let unit = input.audioUnit {
-            var id = device
+        // Always bind AUHAL directly to the resolved input device (even when using the system default).
+        // Leaving CurrentDevice unset makes macOS create a CADefaultDeviceAggregate combining the default
+        // input with the default output (e.g. a multi-output/aggregate speaker device with offline speakers),
+        // which causes CoreAudio StartIO error 35, duplicate IOThread starts, and IOWorkLoop SIGSEGV crashes.
+        if let unit = input.audioUnit {
+            var id = selected.deviceID
             AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &id, UInt32(MemoryLayout<AudioDeviceID>.size))
         }
-        openedDeviceUID = AudioInputInfo.selected(uid: lock.withLock { inputUID })?.uid
+        openedDeviceUID = selected.uid
         let format = input.outputFormat(forBus: 0)
         let hardware = input.inputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0,
@@ -472,7 +484,9 @@ final class AudioRecorder: @unchecked Sendable {
             try engine.start()
         } catch {
             lock.withLock { engineOpen = false }
+            if engine.isRunning { engine.stop() }
             input.removeTap(onBus: 0)
+            engine.reset()
             throw error
         }
         self.engine = engine
@@ -483,8 +497,10 @@ final class AudioRecorder: @unchecked Sendable {
         guard let engine else { return }
         var ignored: NSError?
         _ = OpenFlowTryObjC({
-            engine.inputNode.removeTap(onBus: 0)
+            // Stop the engine before removing the tap so CoreAudio's IOThread halts cleanly first.
             if engine.isRunning { engine.stop() }
+            engine.inputNode.removeTap(onBus: 0)
+            engine.reset()
         }, &ignored)
         self.engine = nil
         if flush { flushConverter() }
