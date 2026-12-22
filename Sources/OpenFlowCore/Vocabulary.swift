@@ -180,6 +180,8 @@ public enum LearnedVocabulary {
         for word in learned where word.status == .active {
             if let spoken = word.spoken, !spoken.isEmpty {
                 guard spoken.caseInsensitiveCompare(word.term) != .orderedSame else { continue }
+                guard !word.term.contains("…"), !spoken.contains("…"),
+                      !CorrectionLearner.changesNumbers(spoken: spoken, written: word.term) else { continue }
                 guard taken.insert(spoken.lowercased()).inserted else { continue }
                 result.append(DictionaryEntry(id: word.id, spoken: spoken, replacement: word.term))
             } else if hasSignificantCasing(word.term), taken.insert(word.term.lowercased()).inserted {
@@ -226,6 +228,18 @@ public enum LearnedVocabulary {
             if $0.count != $1.count { return $0.count > $1.count }
             return $0.lastSeen > $1.lastSeen
         }.filter { seen.insert($0.term.lowercased()).inserted }
+    }
+
+    /// Removes unreviewed/pending automatic corrections that came from placeholders (e.g. "Queue another message…")
+    /// or violate safety rules (e.g. number changes).
+    @discardableResult
+    public static func pruneInvalidCorrections(in words: inout [LearnedWord]) -> Int {
+        let before = words.count
+        words.removeAll { word in
+            guard word.source == .correction, !word.reviewed, let spoken = word.spoken else { return false }
+            return !EditDetector.isLearnable(LearnedCorrection(spoken: spoken, written: word.term))
+        }
+        return before - words.count
     }
 
     /// Keeps the list bounded by dropping the oldest unreviewed automatic entries first.

@@ -124,8 +124,20 @@ public enum EditDetector {
         let edited = String(current[start..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
         let original = inserted.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !edited.isEmpty, edited != original else { return nil }
+        // Reject placeholder text that appears when a chat box is submitted and cleared (e.g. "Queue another message…").
+        if (edited.hasSuffix("…") || edited.hasSuffix("...")), !(original.hasSuffix("…") || original.hasSuffix("...")) {
+            return nil
+        }
         // A region far larger than what was inserted means the surroundings changed, not our text.
         guard edited.count <= original.count * 2 + 80 else { return nil }
+        // If our text was the entire field (typical for chat inputs) and zero words remain in common, the user
+        // submitted the message and typed something new (or a placeholder appeared), rather than editing our text.
+        if before.isEmpty && after.isEmpty {
+            let origWords = wordList(original)
+            if origWords.count >= 2, commonWordCount(origWords, wordList(edited)) == 0 {
+                return nil
+            }
+        }
         return edited
     }
 
@@ -143,7 +155,11 @@ public enum EditDetector {
         let before = wordList(inserted)
         let kept = commonWordCount(before, wordList(edited))
         if before.count >= 6, (before.count - kept) * 2 > before.count { return [] }
-        return found.filter { isLearnable($0) }
+        let trimmed = found.map { item -> LearnedCorrection in
+            let cleanWritten = item.written.trimmingCharacters(in: CharacterSet(charactersIn: ".,!?;:\"“”()[]"))
+            return LearnedCorrection(spoken: item.spoken, written: cleanWritten.isEmpty ? item.written : cleanWritten)
+        }
+        return trimmed.filter { isLearnable($0) }
     }
 
     private static func wordList(_ text: String) -> [String] {
@@ -170,6 +186,11 @@ public enum EditDetector {
         let spoken = correction.spoken.trimmingCharacters(in: .whitespacesAndNewlines)
         let written = correction.written.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !spoken.isEmpty, !written.isEmpty, spoken.lowercased() != written.lowercased() else { return false }
+        guard spoken.count <= 60, written.count <= 60 else { return false }
+        // Placeholders and ellipses are never real word corrections.
+        if spoken.contains("…") || written.contains("…") || spoken.contains("...") || written.contains("...") { return false }
+        // Never learn rules that alter numbers ("207" → "208", "S3" → "S4").
+        if CorrectionLearner.changesNumbers(spoken: spoken, written: written) { return false }
         // Replacing a plain common word everywhere would do more harm than good ("is" → "was").
         let spokenWords = spoken.lowercased().split(separator: " ").map(String.init)
         if spokenWords.allSatisfy({ stopwords.contains($0) }) { return false }

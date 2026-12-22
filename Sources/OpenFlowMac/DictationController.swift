@@ -86,7 +86,10 @@ final class DictationController {
         // A retained take only lives for the session that produced it.
         failedTakes.discard()
         recorder.onLevel = { [weak self] level in
-            MainActor.assumeIsolated { self?.overlay.push(level: level) }
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if let handler = self.practiceLevelHandler { handler(level) } else { self.overlay.push(level: level) }
+            }
         }
         // Learn from edits the user makes to text OpenFlow inserted (see CorrectionWatcher).
         watcher.onCorrections = { [weak self] corrections in self?.model.learnCorrections(corrections) }
@@ -127,7 +130,7 @@ final class DictationController {
     // MARK: Shortcut events
 
     func triggerDown(commandModifierHeld: Bool) {
-        guard !stage.isBusy else { return }
+        guard !stage.isBusy, !isPracticeRecording else { return }
         machine.mode = model.settings.shortcutMode
         perform(machine.press(at: now), commandModifierHeld: commandModifierHeld)
     }
@@ -255,6 +258,97 @@ final class DictationController {
             guard self.alive(gen) else { return }
             self.present(outcome, mode: "dictation", note: nil, capNote: nil, gen: gen)
         }
+    }
+
+    // MARK: Voice Setup practice recording
+
+    private var isPracticeRecording = false
+    private var practiceLevelHandler: ((Float) -> Void)?
+
+    /// Records a single Voice Setup sentence using the existing AudioRecorder (preserving Bluetooth/iPhone ready mode).
+    /// Returns false if a dictation is already active.
+    func startPracticeRecording(onLevel: @escaping (Float) -> Void, onError: @escaping (String) -> Void) -> Bool {
+        guard stage == .idle, !isPracticeRecording else {
+            onError("Finish the current dictation first.")
+            return false
+        }
+        if SystemPermission.microphoneUndetermined {
+            SystemPermission.requestMicrophone { _ in
+                Task { @MainActor in self.model.refreshPermissions() }
+            }
+            onError("Allow microphone access, then try again.")
+            return false
+        }
+        isPracticeRecording = true
+        practiceLevelHandler = onLevel
+        recorder.start { [weak self] result in
+            guard let self else { return }
+            if case .failure(let error) = result {
+                self.isPracticeRecording = false
+                self.practiceLevelHandler = nil
+                onError(error.localizedDescription)
+            }
+        }
+        return true
+    }
+
+    func cancelPracticeRecording() {
+        guard isPracticeRecording else { return }
+        isPracticeRecording = false
+        practiceLevelHandler = nil
+        recorder.cancel()
+    }
+
+    /// Stops the practice recording, transcribes it with the user's real speech model (no cleanup), and diffs against `expected`.
+    func stopPracticeRecording(
+        expected: String,
+        completion: @escaping (Result<(heard: String, corrections: [LearnedCorrection]), Error>) -> Void
+    ) {
+        guard isPracticeRecording else { return }
+        isPracticeRecording = false
+        practiceLevelHandler = nil
+        let settings = model.settings.withLearnedVocabulary()
+        let provider = model.effectiveProvider
+        let apiKey = KeychainStore.apiKey(for: provider)
+        recorder.stop { [weak self] audio in
+            guard let self else { return }
+            Task { @MainActor in
+                guard audio.duration >= Self.minimumDuration, audio.peak >= Self.silencePeak,
+                      !(audio.analysis?.isEffectivelySilent ?? false) else {
+                    completion(.failure(ProviderError.emptyResult))
+                    return
+                }
+                do {
+                    let heard = try await self.transcribePractice(audio: audio, settings: settings, provider: provider, apiKey: apiKey)
+                    let corrections = VoiceSetupAnalyzer.extractCorrections(expected: expected, heard: heard)
+                    completion(.success((heard: heard, corrections: corrections)))
+                } catch {
+                    completion(.failure(error))
+                }
+            }
+        }
+    }
+
+    private func transcribePractice(audio: RecordedAudio, settings: AppSettings, provider: AIProvider, apiKey: String?) async throws -> String {
+        if let apiKey, let base = ProviderCatalog.baseURL(for: provider) {
+            let client = OpenAICompatibleClient(baseURL: base, apiKey: apiKey)
+            let prompt = WhisperPromptBuilder.build(style: .code, terms: settings.hintTerms, profile: settings.profile)
+            var sttModel = settings.transcriptionModel(for: provider)
+            let language = ProviderCatalog.whisperLanguageCode(for: settings.localeIdentifier)
+            let timeout = max(30, audio.duration * 1.5 + 10)
+            let result: TranscriptionResult
+            do {
+                result = try await client.transcribeDetailed(wav: audio.wav, model: sttModel, language: language, prompt: prompt, timeout: timeout)
+            } catch ProviderError.http(let status, _) where status == 429 && sttModel == "whisper-large-v3" && provider == .groq {
+                sttModel = "whisper-large-v3-turbo"
+                result = try await client.transcribeDetailed(wav: audio.wav, model: sttModel, language: language, prompt: prompt, timeout: timeout)
+            }
+            switch HallucinationFilter.evaluate(result, analysis: audio.analysis, prompt: prompt) {
+            case .keep(let kept): return kept.text
+            case .discard: throw ProviderError.emptyResult
+            }
+        }
+        return try await AppleSpeechTranscriber.transcribe(wav: audio.wav, localeIdentifier: settings.localeIdentifier)
     }
 
     // MARK: State machine actions
@@ -570,7 +664,7 @@ final class DictationController {
             if let client {
                 do {
                     let style = settings.contextAwareness ? (take.context?.style ?? .neutral) : .neutral
-                    let prompt = WhisperPromptBuilder.build(style: style, terms: settings.hintTerms)
+                    let prompt = WhisperPromptBuilder.build(style: style, terms: settings.hintTerms, profile: settings.profile)
                     var sttModel = settings.transcriptionModel(for: provider)
                     let language = ProviderCatalog.whisperLanguageCode(for: settings.localeIdentifier)
                     let timeout = max(30, audio.duration * 1.5 + 10)

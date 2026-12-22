@@ -3,8 +3,15 @@ import Foundation
 import SwiftUI
 import OpenFlowCore
 
+enum DashboardTab: Hashable {
+    case home, history, dictionary, personalize, ai, settings
+}
+
 @MainActor
 final class AppModel: ObservableObject {
+    @Published var selectedTab: DashboardTab = .home
+    /// When set, the matching History row opens immediately in edit/train mode ("Fix Last Dictation…").
+    @Published var trainingEntryID: UUID?
     @Published var settings: AppSettings {
         didSet {
             guard settings != oldValue else { return }
@@ -50,6 +57,9 @@ final class AppModel: ObservableObject {
     var onRetry: (() -> Void)?
     var onDiscardRetry: (() -> Void)?
     var requestDashboard: (() -> Void)?
+    var onStartPractice: ((@escaping (Float) -> Void, @escaping (String) -> Void) -> Bool)?
+    var onStopPractice: ((String, @escaping (Result<(heard: String, corrections: [LearnedCorrection]), Error>) -> Void) -> Void)?
+    var onCancelPractice: (() -> Void)?
     /// Called when a Settings shortcut recorder starts/stops capturing, so global shortcuts pause.
     var onShortcutRecording: ((Bool) -> Void)?
 
@@ -81,7 +91,7 @@ final class AppModel: ObservableObject {
             UserDefaults.standard.set(true, forKey: "didAdoptFnHoldShortcut")
         }
         // 0.12: move older settings to the accurate Whisper model and seed the vocabulary list once.
-        let migrated = SettingsMigration.apply(to: &loaded, seedTerms: Self.seedVocabulary)
+        let migrated = SettingsMigration.apply(to: &loaded, seedTerms: Self.seedVocabulary, seedProfile: Self.defaultSeedProfile(for: loaded.localeIdentifier))
         settings = loaded
         historyStore = HistoryStore(fileURL: appSupportURL.appendingPathComponent("history.json"), limit: loaded.historyLimit)
         if migrateShortcut || migrated { saveSettings() }
@@ -238,13 +248,31 @@ final class AppModel: ObservableObject {
 
     /// Remembers wording fixes when the user explicitly saves a correction in History. Only the raw transcript is
     /// compared, never OpenFlow's own cleaned text, and nothing is learned automatically.
+    /// Opens the dashboard directly on History with the latest dictation ready to edit and teach.
+    func openFixLastDictation() {
+        selectedTab = .history
+        trainingEntryID = history.first?.id
+        requestDashboard?()
+    }
+
+    /// Remembers wording fixes when the user explicitly saves a correction in History (works for VS Code, Warp and every app).
+    /// Compares against the raw transcript so OpenFlow's own edits are never double-learned, and saves directly into
+    /// Learned words as active, reviewed corrections (visible and removable in Personalize → Learned words).
     @discardableResult
     func trainCorrection(for entry: TranscriptEntry, corrected: String) async -> Int {
         let written = corrected.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !written.isEmpty else { return 0 }
-        let result = CorrectionLearner.learn(from: entry, corrected: written, into: settings.dictionary)
-        let unique = result.learned
-        if !unique.isEmpty { settings.dictionary = result.dictionary }
+        let result = CorrectionLearner.learn(from: entry, corrected: written, into: [])
+        let unique = result.learned.filter { EditDetector.isLearnable($0) }
+        if !unique.isEmpty {
+            var words = settings.learnedWords
+            for item in unique {
+                if let saved = LearnedVocabulary.recordCorrection(item, threshold: 1, into: &words) {
+                    LearnedVocabulary.approve(saved.id, in: &words)
+                }
+            }
+            settings.learnedWords = words
+        }
         var items = history
         if let index = items.firstIndex(where: { $0.id == entry.id }) {
             let current = items[index]
@@ -255,8 +283,35 @@ final class AppModel: ObservableObject {
             try? await historyStore.replace(with: items)
             history = items
         }
-        stateText = unique.isEmpty ? "No wording change to learn" : "Learned \(unique.count) correction\(unique.count == 1 ? "" : "s"). They will auto-correct next time."
+        if unique.isEmpty {
+            stateText = "Saved text (no safe word replacement to learn)"
+        } else {
+            let summary = unique.prefix(3).map { "“\($0.spoken)” → “\($0.written)”" }.joined(separator: ", ")
+            stateText = "Learned \(summary). It will auto-correct next time."
+            learningNote = "Learned from History: \(summary)."
+        }
         return unique.count
+    }
+
+    /// Saves user-approved corrections from Voice Setup as active, reviewed learned words.
+    @discardableResult
+    func saveVoiceSetupCorrections(_ corrections: [LearnedCorrection]) -> Int {
+        let safe = corrections.filter { EditDetector.isLearnable($0) }
+        guard !safe.isEmpty else { return 0 }
+        var words = settings.learnedWords
+        var savedCount = 0
+        for item in safe {
+            if let word = LearnedVocabulary.recordCorrection(item, threshold: 1, into: &words) {
+                LearnedVocabulary.approve(word.id, in: &words)
+                savedCount += 1
+            }
+        }
+        if savedCount > 0 {
+            settings.learnedWords = words
+            let summary = safe.prefix(3).map { "“\($0.spoken)” → “\($0.written)”" }.joined(separator: ", ")
+            learningNote = "Saved \(savedCount) correction\(savedCount == 1 ? "" : "s") from Voice setup: \(summary)."
+        }
+        return savedCount
     }
 
     func deleteHistoryEntry(_ entry: TranscriptEntry) async {
@@ -275,6 +330,18 @@ final class AppModel: ObservableObject {
 
     /// Names and tools the first learned-word list starts with (all editable in the Learned tab).
     static let seedVocabulary = ["Keydemand", "OpenFlow", "VS Code", "Cursor", "Codex", "Muse", "Warp", "AWS", "S3", "EC2"]
+
+    /// One-time starting profile seeded on upgrade to 0.15 (all fields are visible and editable in Personalize → Profile).
+    static func defaultSeedProfile(for localeIdentifier: String) -> PersonalProfile {
+        PersonalProfile(
+            displayName: "Arvind",
+            roleAndDomain: "Software & DevOps engineer working on Keydemand and AI tools",
+            accentNote: PersonalProfile.defaultAccentNote(for: localeIdentifier),
+            peopleAndProjects: ["Keydemand", "OpenFlow", "Grok Bot", "Grok Build", "Pratik", "Stephen", "Blender", "APIs", "PRs", "Dynamic Island", "Skydive", "Freefall"],
+            preferredStyle: "Concise and direct; preserve technical terms and identifiers",
+            keepNumbersAsDigits: true
+        )
+    }
 
     @Published var learningNote: String?
     @Published var isImprovingVocabulary = false

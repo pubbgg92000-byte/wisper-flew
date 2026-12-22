@@ -49,10 +49,24 @@ enum FrontmostContext {
         return subrole == kAXSecureTextFieldSubrole
     }
 
-    /// The focused text control (outside OpenFlow, never a secure field) and its full text. Nil when the app does not
-    /// expose its text through Accessibility, which is common for Electron editors and terminals.
+    /// The focused text control (outside OpenFlow, never a secure field) and its full text.
+    /// Attempts `AXManualAccessibility` for Electron/Chromium apps (e.g. VS Code, Cursor, Slack) if the first read
+    /// finds no text, though Monaco editors and terminals still may not expose full buffer text.
     static func focusedTextSnapshot(maxLength: Int = 200_000) -> (element: AXUIElement, text: String)? {
         guard SystemPermission.accessibilityTrusted else { return nil }
+        if let hit = readFocusedElement(maxLength: maxLength) { return hit }
+        // Best-effort opt-in for Electron/Chromium apps whose AX tree stays off until requested.
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.bundleIdentifier != Bundle.main.bundleIdentifier {
+            let axApp = AXUIElementCreateApplication(front.processIdentifier)
+            AXUIElementSetMessagingTimeout(axApp, 0.25)
+            AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+            if let hit = readFocusedElement(maxLength: maxLength) { return hit }
+        }
+        return nil
+    }
+
+    private static func readFocusedElement(maxLength: Int) -> (element: AXUIElement, text: String)? {
         let system = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(system, 0.25)
         guard let focused: AXUIElement = copy(system, kAXFocusedUIElementAttribute) else { return nil }
@@ -61,16 +75,34 @@ enum FrontmostContext {
         if pid == ProcessInfo.processInfo.processIdentifier { return nil }
         AXUIElementSetMessagingTimeout(focused, 0.25)
         if isSecure(focused) { return nil }
-        guard let text = textValue(of: focused, maxLength: maxLength) else { return nil }
+        guard let text = textValue(of: focused, maxLength: maxLength), !text.isEmpty else { return nil }
         return (focused, text)
     }
 
     /// Current text of a control found earlier, or nil if it no longer answers.
+    /// Returns "" when the control is displaying its placeholder text so placeholders are never mistaken for edits.
     static func textValue(of element: AXUIElement, maxLength: Int = 200_000) -> String? {
         AXUIElementSetMessagingTimeout(element, 0.25)
         if isSecure(element) { return nil }
-        guard let text: String = copy(element, kAXValueAttribute), text.count <= maxLength else { return nil }
-        return text
+        let placeholder: String? = copy(element, kAXPlaceholderValueAttribute)
+        if let text: String = copy(element, kAXValueAttribute) {
+            guard text.count <= maxLength else { return nil }
+            if let placeholder, !placeholder.isEmpty, text == placeholder { return "" }
+            return text
+        }
+        // Fallback for Chromium/Electron text controls that expose text via parameterized string ranges.
+        if let count: Int = copy(element, kAXNumberOfCharactersAttribute), count > 0, count <= maxLength {
+            var cfRange = CFRange(location: 0, length: count)
+            if let rangeValue = AXValueCreate(.cfRange, &cfRange) {
+                var value: CFTypeRef?
+                if AXUIElementCopyParameterizedAttributeValue(element, kAXStringForRangeParameterizedAttribute as CFString, rangeValue, &value) == .success,
+                   let text = value as? String {
+                    if let placeholder, !placeholder.isEmpty, text == placeholder { return "" }
+                    return text
+                }
+            }
+        }
+        return nil
     }
 
     /// Inserts `text` at the caret in the focused text field, or replaces the current selection.

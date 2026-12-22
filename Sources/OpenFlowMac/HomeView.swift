@@ -14,9 +14,16 @@ struct HomeView: View {
                     .accessibilityLabel(model.stage.label)
                 Text(model.stage.headline).font(.largeTitle.bold())
                 Text(model.stateText).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                Button(buttonTitle) { model.onStartStop?() }
-                    .buttonStyle(.borderedProminent).controlSize(.large)
-                    .disabled(model.stage.isBusy)
+                HStack(spacing: 12) {
+                    Button(buttonTitle) { model.onStartStop?() }
+                        .buttonStyle(.borderedProminent).controlSize(.large)
+                        .disabled(model.stage.isBusy)
+                    if !model.history.isEmpty && model.stage == .idle {
+                        Button("Fix Last Dictation…") { model.openFixLastDictation() }
+                            .controlSize(.large)
+                            .help("Edit your last dictation in History to teach OpenFlow any misheard words (works in VS Code, Warp and every app).")
+                    }
+                }
                 if model.retryAvailable { retryBanner }
 
                 howTo

@@ -32,8 +32,15 @@ public enum WhisperPromptBuilder {
         return Int(total.rounded(.up))
     }
 
-    /// - Parameter terms: the user's vocabulary, most important first.
-    public static func build(style: ContextStyle, terms: [String], tokenBudget: Int = WhisperPromptBuilder.tokenBudget) -> String? {
+    /// - Parameters:
+    ///   - terms: the user's vocabulary, most important first.
+    ///   - profile: optional speaker profile (names/projects go first; short domain hint enriches the lead sentence).
+    public static func build(
+        style: ContextStyle,
+        terms: [String],
+        profile: PersonalProfile? = nil,
+        tokenBudget: Int = WhisperPromptBuilder.tokenBudget
+    ) -> String? {
         var ordered: [String] = []
         var seen = Set<String>()
         func add(_ term: String) {
@@ -41,11 +48,20 @@ public enum WhisperPromptBuilder {
             guard !trimmed.isEmpty, trimmed.count <= 40, !trimmed.contains("\n"), seen.insert(trimmed.lowercased()).inserted else { return }
             ordered.append(trimmed)
         }
+        profile?.cleanedTerms.forEach(add)
         terms.forEach(add)
         if style == .code { technicalTerms.forEach(add) }
-        guard !ordered.isEmpty || style != .neutral else { return nil }
+        let domainHint = profile?.whisperDomainHint()
+        guard !ordered.isEmpty || style != .neutral || domainHint != nil else { return nil }
 
         var prompt = lead(for: style)
+        if let domainHint {
+            let withDomain = prompt + " Topic: " + domainHint + "."
+            // Only keep the domain sentence if plenty of room remains for the glossary.
+            if estimateTokens(withDomain) <= max(40, tokenBudget - 80) {
+                prompt = withDomain
+            }
+        }
         guard estimateTokens(prompt) <= tokenBudget else { return nil }
         var glossary = ""
         for term in ordered {

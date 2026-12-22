@@ -12,6 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var cancelItem: NSMenuItem?
     private var retryItem: NSMenuItem?
     private var pasteLastItem: NSMenuItem?
+    private var fixLastItem: NSMenuItem?
     private var stageObservers: [AnyCancellable] = []
     private var dashboardWindow: NSWindow?
     private lazy var model = AppModel(appSupportURL: Self.appSupportURL)
@@ -34,13 +35,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.onRetry = { [weak self] in self?.controller.retryLastTake() }
         model.onDiscardRetry = { [weak self] in self?.controller.discardRetry() }
         model.requestDashboard = { [weak self] in self?.showDashboard() }
+        model.onStartPractice = { [weak self] onLevel, onError in
+            self?.controller.startPracticeRecording(onLevel: onLevel, onError: onError) ?? false
+        }
+        model.onStopPractice = { [weak self] expected, completion in
+            self?.controller.stopPracticeRecording(expected: expected, completion: completion)
+        }
+        model.onCancelPractice = { [weak self] in self?.controller.cancelPracticeRecording() }
         model.onShortcutRecording = { [weak self] recording in self?.hotkeys.isPaused = recording }
         model.onSettingsChanged = { [weak self] in self?.settingsChanged() }
         lastSettings = model.settings
         // The menu bar reads the same published stage as Home.
         stageObservers = [
             model.$stage.receive(on: RunLoop.main).sink { [weak self] _ in self?.refreshMenu() },
-            model.$retryAvailable.receive(on: RunLoop.main).sink { [weak self] _ in self?.refreshMenu() }
+            model.$retryAvailable.receive(on: RunLoop.main).sink { [weak self] _ in self?.refreshMenu() },
+            model.$history.receive(on: RunLoop.main).sink { [weak self] _ in self?.refreshMenu() }
         ]
         syncLaunchAtLogin()
         startHotkeys()
@@ -116,6 +125,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         cancelItem = menu.addItem(withTitle: "Cancel Dictation", action: #selector(cancelFromMenu), keyEquivalent: "")
         retryItem = menu.addItem(withTitle: "Retry Last Recording", action: #selector(retryFromMenu), keyEquivalent: "")
         pasteLastItem = menu.addItem(withTitle: "Paste Last Transcript", action: #selector(pasteLast), keyEquivalent: "")
+        fixLastItem = menu.addItem(withTitle: "Fix Last Dictation…", action: #selector(fixLastDictation), keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit OpenFlow", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.autoenablesItems = false
@@ -131,6 +141,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         retryItem?.isHidden = !model.retryAvailable
         retryItem?.isEnabled = model.retryAvailable && stage == .idle
         pasteLastItem?.isEnabled = stage == .idle
+        fixLastItem?.isEnabled = stage == .idle && !model.history.isEmpty
         let symbol: String
         switch stage {
         case .idle: symbol = "waveform"
@@ -162,6 +173,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func retryFromMenu() { controller.retryLastTake() }
 
     @objc private func pasteLast() { controller.pasteLastTranscript() }
+    @objc private func fixLastDictation() { model.openFixLastDictation() }
 
     // MARK: Login item & permissions
 

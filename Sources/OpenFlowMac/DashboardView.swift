@@ -6,19 +6,25 @@ struct DashboardView: View {
     @State private var search = ""
 
     var body: some View {
-        TabView {
+        TabView(selection: $model.selectedTab) {
             HomeView(model: model)
                 .tabItem { Label("Home", systemImage: "waveform") }
+                .tag(DashboardTab.home)
             history
                 .tabItem { Label("History", systemImage: "clock") }
+                .tag(DashboardTab.history)
             vocabulary
                 .tabItem { Label("Dictionary", systemImage: "text.book.closed") }
-            LearnedWordsView(model: model)
-                .tabItem { Label("Learned", systemImage: "brain") }
+                .tag(DashboardTab.dictionary)
+            PersonalizeView(model: model)
+                .tabItem { Label("Personalize", systemImage: "person.crop.circle.badge.checkmark") }
+                .tag(DashboardTab.personalize)
             AISettingsView(model: model)
                 .tabItem { Label("AI", systemImage: "sparkles") }
+                .tag(DashboardTab.ai)
             settings
                 .tabItem { Label("Settings", systemImage: "gear") }
+                .tag(DashboardTab.settings)
         }
         .frame(minWidth: 800, minHeight: 580)
         .padding(12)
@@ -44,7 +50,13 @@ struct DashboardView: View {
             }
             List {
                 ForEach(filteredHistory) { entry in
-                    HistoryRow(entry: entry, copy: { model.copy($0) }, delete: { Task { await model.deleteHistoryEntry(entry) } }) { corrected in
+                    HistoryRow(
+                        entry: entry,
+                        autoTrain: model.trainingEntryID == entry.id,
+                        onFinishAutoTrain: { if model.trainingEntryID == entry.id { model.trainingEntryID = nil } },
+                        copy: { model.copy($0) },
+                        delete: { Task { await model.deleteHistoryEntry(entry) } }
+                    ) { corrected in
                         Task { await model.trainCorrection(for: entry, corrected: corrected) }
                     }
                 }
@@ -186,6 +198,8 @@ enum ShortcutText {
 
 private struct HistoryRow: View {
     let entry: TranscriptEntry
+    let autoTrain: Bool
+    let onFinishAutoTrain: () -> Void
     let copy: (String) -> Void
     let delete: () -> Void
     let train: (String) -> Void
@@ -204,12 +218,17 @@ private struct HistoryRow: View {
                 TextField("Correct wording", text: $draft, axis: .vertical)
                     .textFieldStyle(.roundedBorder)
                 HStack {
-                    Button("Save correction") {
+                    Button("Save & Learn") {
                         train(draft)
                         training = false
+                        onFinishAutoTrain()
                     }
+                    .buttonStyle(.borderedProminent)
                     .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    Button("Cancel") { training = false }
+                    Button("Cancel") {
+                        training = false
+                        onFinishAutoTrain()
+                    }
                 }
             }
             HStack(spacing: 10) {
@@ -232,5 +251,17 @@ private struct HistoryRow: View {
             .font(.caption).foregroundStyle(.secondary)
         }
         .padding(.vertical, 5)
+        .onAppear {
+            if autoTrain && !training {
+                draft = entry.cleanedText
+                training = true
+            }
+        }
+        .onChange(of: autoTrain) { _, shouldOpen in
+            if shouldOpen && !training {
+                draft = entry.cleanedText
+                training = true
+            }
+        }
     }
 }

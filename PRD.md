@@ -308,3 +308,13 @@ A new macOS user can install OpenFlow, complete permissions, dictate into the to
 | Cleanup | Prompt forbids changing digits, codes and identifiers; code contexts write spoken numbers as digits; replies that stop with `finish_reason=length` are rejected (local cleanup used) instead of inserted truncated; 12 s timeout. |
 | Learning | `CorrectionWatcher` watches the focused field for up to 60 s after insertion, `EditDetector` finds what the inserted text became, `CorrectionLearner` diffs it; `LearnedVocabulary` stores corrections (pending until seen 1 or 2 times), frequency terms (`FrequencyLearner`), manual and AI-suggested words in `settings.json`. The Learned tab shows, approves and removes them. |
 | Migration | `settingsVersion` 2: existing Groq turbo setting moves to v3 once; vocabulary list seeded once. |
+
+
+### 0.15 — Personalization & reliable learning (implemented, 22 Dec 2026)
+
+| Capability | Implementation |
+|---|---|
+| Personal profile | `PersonalProfile` (name, work/domain, accent/English variety, names/projects/product terms, writing style, keep numbers as digits) editable in **Personalize → Profile**; feeds both `WhisperPromptBuilder` (vocabulary + short domain hint) and `PromptBuilder.cleanupSystemPrompt` (speaker profile + preferred spellings). |
+| Reliable learning in VS Code / Warp | **Menu Bar → Fix Last Dictation…** (and Home button) jumps straight to **History** with the newest dictation open for **Save & Learn**, recording directly into active learned words. `FrontmostContext` also tries `AXManualAccessibility` and parameterized range reads for Electron/Chromium fields, and filters placeholder text (`kAXPlaceholderValueAttribute`). |
+| Safety guards | `EditDetector`, `CorrectionLearner`, and `LearnedVocabulary` reject chat placeholders (e.g. `Queue another message…`), full-field replacements with no shared words, and number-changing rules (`207 → 208`, `S3 → S4`). Migration v4 cleans invalid pending placeholder corrections and seeds the profile once. |
+| Optional Voice setup | **Personalize → Voice setup**: 4 editable sentences built from the user's own terms; records via the existing `AudioRecorder`, transcribes raw speech, diffs with `VoiceSetupAnalyzer`, and lets the user approve corrections to save locally. Does not retrain the cloud speech model. |

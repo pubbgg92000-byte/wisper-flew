@@ -3,13 +3,13 @@ import XCTest
 
 final class EditDetectorTests: XCTestCase {
     func testFindsTheEditedSentenceInsideAFieldWithSurroundingText() throws {
-        let inserted = "Deploy it to Estrange 10N tonight."
-        let baseline = "Notes:\nDeploy it to Estrange 10N tonight.\nNext item"
-        let current = "Notes:\nDeploy it to S3 tonight.\nNext item"
+        let inserted = "Deploy it to Kiedemann tonight."
+        let baseline = "Notes:\nDeploy it to Kiedemann tonight.\nNext item"
+        let current = "Notes:\nDeploy it to Keydemand tonight.\nNext item"
         let edited = try XCTUnwrap(EditDetector.editedText(baseline: baseline, inserted: inserted, current: current))
-        XCTAssertEqual(edited, "Deploy it to S3 tonight.")
+        XCTAssertEqual(edited, "Deploy it to Keydemand tonight.")
         let corrections = EditDetector.learnableCorrections(inserted: inserted, edited: edited)
-        XCTAssertEqual(corrections, [LearnedCorrection(spoken: "Estrange 10N", written: "S3")])
+        XCTAssertEqual(corrections, [LearnedCorrection(spoken: "Kiedemann", written: "Keydemand")])
     }
 
     func testTextTypedAfterTheInsertionDoesNotBecomeACorrection() throws {

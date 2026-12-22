@@ -57,7 +57,8 @@ public enum CleanupEngine {
             style: style,
             dictionaryTerms: settings.spellingTerms,
             languageName: ProviderCatalog.languageName(for: settings.localeIdentifier),
-            hasSnippetTokens: !protector.tokens.isEmpty
+            hasSnippetTokens: !protector.tokens.isEmpty,
+            profile: settings.profile
         )
         let user = PromptBuilder.cleanupUserMessage(
             transcript: protected,

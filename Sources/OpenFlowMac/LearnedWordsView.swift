@@ -17,7 +17,7 @@ struct LearnedWordsView: View {
             GroupBox {
                 VStack(alignment: .leading, spacing: 8) {
                     Toggle("Learn as I speak", isOn: $model.settings.autoLearn)
-                    Text("Notices when you edit text OpenFlow inserted (in apps that expose their text, such as Notes, Mail, Messages and web fields) and terms you use often. Nothing extra is sent anywhere.")
+                    Text("Notices when you edit text OpenFlow inserted (in apps that expose their text) and terms you use often. In VS Code, Warp or terminals, use Menu Bar → Fix Last Dictation… (or History → Train) to teach misheard words directly. Nothing extra is sent anywhere.")
                         .font(.caption).foregroundStyle(.secondary)
                     Picker("Turn a correction into an automatic replacement after", selection: $model.settings.learnThreshold) {
                         Text("1 time").tag(1)

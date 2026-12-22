@@ -135,7 +135,7 @@ public struct ModifierChord: OptionSet, Sendable {
 
 public struct AppSettings: Codable, Sendable, Equatable {
     /// Bumped when a release changes defaults that existing settings files must be moved to (see `SettingsMigration`).
-    public static let currentVersion = 3
+    public static let currentVersion = 4
     public var settingsVersion = AppSettings.currentVersion
     /// Locale such as "en-US", or `AppSettings.autoLanguage` to let the cloud model detect it.
     public var localeIdentifier = Locale.current.identifier
@@ -179,6 +179,8 @@ public struct AppSettings: Codable, Sendable, Equatable {
     /// How many times the same correction must be seen before it becomes an automatic replacement (1 or 2).
     public var learnThreshold = 2
     public var learnedWords: [LearnedWord] = []
+    /// Personal speaker profile (names, projects, accent, style) used for speech hints and cleanup.
+    public var profile = PersonalProfile()
 
     // Microphone
     /// Keep a slow-starting microphone (Bluetooth, or an iPhone/iPad used as a microphone) open between dictations, remembering the last second or so, so speech is caught
@@ -210,14 +212,15 @@ public struct AppSettings: Codable, Sendable, Equatable {
     /// Preferred spellings for the cleanup model: the Dictionary first, then active learned words.
     public var spellingTerms: [String] {
         var seen = Set<String>()
-        return (PromptBuilder.dictionaryTerms(dictionary) + LearnedVocabulary.spellingTerms(learned: learnedWords))
+        return (PromptBuilder.dictionaryTerms(dictionary) + profile.cleanedTerms + LearnedVocabulary.spellingTerms(learned: learnedWords))
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty && seen.insert($0.lowercased()).inserted }
     }
 
-    /// Vocabulary for the speech model's hint: Dictionary, learned and pending words, then snippet triggers.
+    /// Vocabulary for the speech model's hint: Dictionary, personal profile, learned and pending words, then snippet triggers.
     public var hintTerms: [String] {
         var terms = dictionary.filter(\.isEnabled).map(\.replacement)
+        terms += profile.cleanedTerms
         terms += LearnedVocabulary.hintTerms(learned: learnedWords)
         terms += snippets.filter(\.isEnabled).map(\.trigger)
         return terms
@@ -245,7 +248,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
              historyLimit, dictionary, snippets, provider, groqTranscriptionModel, groqCleanupModel,
              openAITranscriptionModel, openAICleanupModel, contextAwareness, useSelectedTextAsContext,
              appleSpeechFallback, settingsVersion, autoLearn, learnThreshold, learnedWords,
-             keepMicrophoneReady, keepMicrophoneReadyMinutes, inputDeviceUID
+             keepMicrophoneReady, keepMicrophoneReadyMinutes, inputDeviceUID, profile
     }
 
     public init(from decoder: Decoder) throws {
@@ -285,6 +288,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         autoLearn = try values.decodeIfPresent(Bool.self, forKey: .autoLearn) ?? true
         learnThreshold = min(2, max(1, try values.decodeIfPresent(Int.self, forKey: .learnThreshold) ?? 2))
         learnedWords = try values.decodeIfPresent([LearnedWord].self, forKey: .learnedWords) ?? []
+        profile = try values.decodeIfPresent(PersonalProfile.self, forKey: .profile) ?? PersonalProfile()
         keepMicrophoneReady = try values.decodeIfPresent(Bool.self, forKey: .keepMicrophoneReady) ?? defaults.keepMicrophoneReady
         keepMicrophoneReadyMinutes = max(0, try values.decodeIfPresent(Int.self, forKey: .keepMicrophoneReadyMinutes) ?? defaults.keepMicrophoneReadyMinutes)
         inputDeviceUID = try values.decodeIfPresent(String.self, forKey: .inputDeviceUID)
@@ -322,6 +326,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         try c.encode(autoLearn, forKey: .autoLearn)
         try c.encode(learnThreshold, forKey: .learnThreshold)
         try c.encode(learnedWords, forKey: .learnedWords)
+        try c.encode(profile, forKey: .profile)
     }
 }
 
@@ -330,7 +335,7 @@ public enum SettingsMigration {
     /// Moves settings written by an older version forward. Returns true when anything changed (so it should be saved).
     /// - Parameter seedTerms: personal vocabulary to start the learned list with (added once, as "added by you").
     @discardableResult
-    public static func apply(to settings: inout AppSettings, seedTerms: [String] = []) -> Bool {
+    public static func apply(to settings: inout AppSettings, seedTerms: [String] = [], seedProfile: PersonalProfile? = nil) -> Bool {
         guard settings.settingsVersion < AppSettings.currentVersion else { return false }
         if settings.settingsVersion < 2 {
             // 0.12: Groq's whisper-large-v3 is the default; the turbo variant misheard numbers and codes.
@@ -344,6 +349,15 @@ public enum SettingsMigration {
             // open while the Mac is in use (it closes on lock or sleep) instead of closing after 15 idle minutes.
             settings.keepMicrophoneReady = true
             settings.keepMicrophoneReadyMinutes = 0
+        }
+        if settings.settingsVersion < 4 {
+            // 0.15: remove any invalid placeholder corrections (e.g. "Queue another message…") and seed profile once.
+            LearnedVocabulary.pruneInvalidCorrections(in: &settings.learnedWords)
+            if settings.profile.isEmpty, let seedProfile {
+                settings.profile = seedProfile
+            } else if settings.profile.accentNote.isEmpty {
+                settings.profile.accentNote = PersonalProfile.defaultAccentNote(for: settings.localeIdentifier)
+            }
         }
         settings.settingsVersion = AppSettings.currentVersion
         return true

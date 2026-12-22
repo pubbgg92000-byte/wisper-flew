@@ -10,7 +10,8 @@ public enum PromptBuilder {
         style: ContextStyle,
         dictionaryTerms: [String],
         languageName: String?,
-        hasSnippetTokens: Bool = false
+        hasSnippetTokens: Bool = false,
+        profile: PersonalProfile? = nil
     ) -> String {
         var lines: [String] = []
         lines.append("You are the text-formatting stage of a voice dictation tool. The user spoke the text inside \(transcriptOpen) tags; it was transcribed by a speech recognizer and will be typed into another app exactly as you return it.")
@@ -44,6 +45,10 @@ public enum PromptBuilder {
         }
         lines.append("")
         lines.append("Destination style: \(styleGuidance(style, level: level))")
+        if let guidance = profile?.cleanupGuidance() {
+            lines.append("")
+            lines.append(guidance)
+        }
         let terms = dictionaryTerms.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         if !terms.isEmpty {
             lines.append("")

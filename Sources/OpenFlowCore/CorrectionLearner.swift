@@ -1,7 +1,7 @@
 import Foundation
 
 /// A wording fix learned from one correction: what was heard, and what should be written.
-public struct LearnedCorrection: Equatable, Sendable {
+public struct LearnedCorrection: Equatable, Hashable, Sendable {
     public var spoken: String
     public var written: String
 
@@ -61,10 +61,41 @@ public enum CorrectionLearner {
         guard !written.isEmpty else { return (dictionary, []) }
         var unique: [LearnedCorrection] = []
         for item in corrections(heard: entry.rawText, corrected: written)
-        where !unique.contains(where: { $0.spoken.caseInsensitiveCompare(item.spoken) == .orderedSame }) {
+        where !changesNumbers(spoken: item.spoken, written: item.written) &&
+              !unique.contains(where: { $0.spoken.caseInsensitiveCompare(item.spoken) == .orderedSame }) {
             unique.append(item)
         }
         return (merge(unique, into: dictionary), unique)
+    }
+
+    /// True when applying `spoken → written` would alter numbers (e.g. "207" → "208", "S3" → "S4", "3" → "4").
+    /// Learned rules must never rewrite numbers.
+    public static func changesNumbers(spoken: String, written: String) -> Bool {
+        let spokenDigits = digitTokens(in: spoken)
+        let writtenDigits = digitTokens(in: written)
+        let spokenNumbers = NumberWords.supportedIntegers(in: spoken)
+        let writtenNumbers = NumberWords.supportedIntegers(in: written)
+        // Pure number spoken forms ("207", "three") must never become global replacement rules.
+        let spokenWords = spoken.lowercased().split(whereSeparator: \.isWhitespace).map {
+            $0.trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.symbols))
+        }.filter { !$0.isEmpty }
+        if !spokenWords.isEmpty, spokenWords.allSatisfy({ !$0.isEmpty && ($0.allSatisfy(\.isNumber) || NumberWords.values[$0] != nil) }) {
+            return true
+        }
+        // If both sides contain digits and the digit sequences differ, reject.
+        if !spokenDigits.isEmpty, !writtenDigits.isEmpty, spokenDigits != writtenDigits {
+            return true
+        }
+        // If spoken contains digits that disappear in written, or written introduces different numbers than spoken.
+        if !spokenDigits.isEmpty, writtenDigits.isEmpty { return true }
+        if !spokenNumbers.isEmpty, !writtenNumbers.isEmpty, spokenNumbers != writtenNumbers { return true }
+        return false
+    }
+
+    private static func digitTokens(in text: String) -> [String] {
+        guard let regex = try? NSRegularExpression(pattern: "\\d+") else { return [] }
+        let ns = text as NSString
+        return regex.matches(in: text, range: NSRange(location: 0, length: ns.length)).map { ns.substring(with: $0.range) }
     }
 
     /// Adds new fixes and updates an existing row when the same spoken form is corrected again.
