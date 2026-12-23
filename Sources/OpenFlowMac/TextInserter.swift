@@ -51,64 +51,90 @@ final class SystemPasteboard: PasteboardAccess {
 
 @MainActor
 final class TextInserter {
-    enum Outcome: Equatable {
-        case pasted
-        case copiedOnly(String)
-    }
-
     /// How long to wait for the target app to read the clipboard before restoring the old contents.
     static let restoreDelay: TimeInterval = 1.2
+    private static let activationDelay: UInt64 = 180_000_000
+    private static let pasteUnavailable = "Copied, but not pasted: allow OpenFlow under Privacy & Security → Accessibility, then press ⌘V."
+    private static let pasteFailed = "Copied, but not pasted: could not send the paste shortcut. Press ⌘V."
+    private static let secureField = "Copied, not pasted: OpenFlow does not insert into password fields. Press ⌘V in a normal text field."
 
-    func insert(_ text: String, autoPaste: Bool, restoreClipboard: Bool, targetPID: pid_t? = nil) -> Outcome {
+    func insert(_ text: String, autoPaste: Bool, restoreClipboard: Bool, targetPID: pid_t? = nil) async -> InsertionResult {
         let pasteboard = SystemPasteboard()
+        pasteboard.markTransient = restoreClipboard
         guard autoPaste else {
             pasteboard.writeText(text)
             return .copiedOnly("Auto-paste is off — copied to the clipboard.")
         }
+        if FrontmostContext.focusedFieldIsSecure() {
+            pasteboard.writeText(text)
+            return .copiedOnly(Self.secureField)
+        }
         guard SystemPermission.accessibilityTrusted || SystemPermission.canPostEvents else {
             pasteboard.writeText(text)
-            return .copiedOnly("Copied, but not pasted: allow OpenFlow under Privacy & Security → Accessibility, then press ⌘V.")
+            return .copiedOnly(Self.pasteUnavailable)
         }
         let pid = targetPID ?? Self.targetProcessID()
         if let pid, let app = NSRunningApplication(processIdentifier: pid),
            NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
             NSApp.yieldActivation(to: app)
             app.activate()
+            try? await Task.sleep(nanoseconds: Self.activationDelay)
         }
+        if Task.isCancelled { return .skipped }
+
+        if FrontmostContext.focusedFieldIsSecure() {
+            pasteboard.writeText(text)
+            return .copiedOnly(Self.secureField)
+        }
+
         let canEditField = SystemPermission.accessibilityTrusted
-        let canPressPaste = SystemPermission.canPostEvents
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-            if canEditField, FrontmostContext.insertIntoFocusedField(text) {
-                pasteboard.writeText(text)
-                return
-            }
-            guard canPressPaste else {
-                pasteboard.writeText(text)
-                return
-            }
-            if restoreClipboard {
-                let transaction = ClipboardTransaction(pasteboard: pasteboard)
-                transaction.begin(text: text)
-                Self.postKeyCombo(CGKeyCode(kVK_ANSI_V))
-                DispatchQueue.main.asyncAfter(deadline: .now() + Self.restoreDelay) {
-                    transaction.finish()
-                    pasteboard.writeText(text)
-                }
-            } else {
-                pasteboard.writeText(text)
-                Self.postKeyCombo(CGKeyCode(kVK_ANSI_V))
-            }
+        if canEditField, FrontmostContext.insertIntoFocusedField(text) {
+            // Accessibility wrote the text. Leave the user's clipboard alone.
+            return .pasted
         }
-        return .pasted
+        if Task.isCancelled { return .skipped }
+
+        guard SystemPermission.canPostEvents else {
+            pasteboard.writeText(text)
+            return InsertionResult.afterAttempt(accessibilitySucceeded: false, pastePosted: false, copyMessage: Self.pasteUnavailable)
+        }
+        if FrontmostContext.focusedFieldIsSecure() {
+            pasteboard.writeText(text)
+            return .copiedOnly(Self.secureField)
+        }
+
+        if restoreClipboard {
+            let transaction = ClipboardTransaction(pasteboard: pasteboard)
+            transaction.begin(text: text)
+            let posted = Self.postKeyCombo(CGKeyCode(kVK_ANSI_V))
+            if !posted {
+                _ = transaction.finish()
+                pasteboard.writeText(text)
+                return .copiedOnly(Self.pasteFailed)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.restoreDelay) {
+                transaction.finish()
+            }
+            return .pasted
+        }
+
+        pasteboard.writeText(text)
+        let posted = Self.postKeyCombo(CGKeyCode(kVK_ANSI_V))
+        return InsertionResult.afterAttempt(
+            accessibilitySucceeded: false,
+            pastePosted: posted,
+            copyMessage: Self.pasteFailed
+        )
     }
 
     /// Copies the current selection with ⌘C, returns it, and restores the previous clipboard.
     func copySelection() async -> String? {
+        if FrontmostContext.focusedFieldIsSecure() { return nil }
         guard SystemPermission.canPostEvents else { return nil }
         let pasteboard = SystemPasteboard()
         let saved = pasteboard.snapshotItems()
         let before = pasteboard.changeCount
-        Self.postKeyCombo(CGKeyCode(kVK_ANSI_C))
+        guard Self.postKeyCombo(CGKeyCode(kVK_ANSI_C)) else { return nil }
         var text: String?
         for _ in 0..<12 {
             try? await Task.sleep(nanoseconds: 50_000_000)
@@ -128,16 +154,18 @@ final class TextInserter {
         return app.processIdentifier
     }
 
-    static func postKeyCombo(_ key: CGKeyCode, flags: CGEventFlags = .maskCommand) {
+    @discardableResult
+    static func postKeyCombo(_ key: CGKeyCode, flags: CGEventFlags = .maskCommand) -> Bool {
         // Post a normal Command shortcut. Sending it only to a process id is ignored by
         // browsers and Electron apps, so the text never appears even though we report success.
         let source = CGEventSource(stateID: .combinedSessionState)
         source?.localEventsSuppressionInterval = 0
         guard let down = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: true),
-              let up = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: false) else { return }
+              let up = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: false) else { return false }
         down.flags = flags
         up.flags = flags
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
+        return true
     }
 }

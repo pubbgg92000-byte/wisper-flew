@@ -104,6 +104,11 @@ final class ClipboardTransactionTests: XCTestCase {
         XCTAssertEqual(pb.readText(), "newer")
     }
 
+    func testShouldRestoreWhenUserCopiesDuringWait() {
+        XCTAssertTrue(ClipboardTransaction.shouldRestore(ourChangeCount: 4, currentChangeCount: 4))
+        XCTAssertFalse(ClipboardTransaction.shouldRestore(ourChangeCount: 4, currentChangeCount: 5), "A newer copy must win")
+    }
+
     func testEmptyClipboardRestoresToEmpty() {
         let pb = MockPasteboard()
         let tx = ClipboardTransaction(pasteboard: pb)
@@ -159,6 +164,12 @@ final class ProviderClientTests: XCTestCase {
         XCTAssertTrue(ProviderError.http(status: 401, message: "x").localizedDescription.contains("rejected"))
     }
 
+    func testInsertionResultAfterAttempt() {
+        XCTAssertEqual(InsertionResult.afterAttempt(accessibilitySucceeded: true, pastePosted: false, copyMessage: "x"), .pasted)
+        XCTAssertEqual(InsertionResult.afterAttempt(accessibilitySucceeded: false, pastePosted: true, copyMessage: "x"), .pasted)
+        XCTAssertEqual(InsertionResult.afterAttempt(accessibilitySucceeded: false, pastePosted: false, copyMessage: "Copied"), .copiedOnly("Copied"))
+    }
+
     func testWAVHeader() {
         let wav = WAVEncoder.encode(samples: [0, 1000, -1000, 32767], sampleRate: 16_000)
         XCTAssertEqual(wav.count, 44 + 8)
@@ -167,5 +178,96 @@ final class ProviderClientTests: XCTestCase {
         let rate = wav[24..<28].enumerated().reduce(0) { $0 | (Int($1.element) << (8 * $1.offset)) }
         XCTAssertEqual(rate, 16_000)
         XCTAssertEqual(WAVEncoder.duration(sampleCount: 32_000, sampleRate: 16_000), 2)
+    }
+}
+
+final class AudioAndHistoryTests: XCTestCase {
+    func testInt16BuffersAreNotTreatedAsSilence() {
+        let samples: [Int16] = [0, 4000, -8000, 12000]
+        let metrics = AudioLevelMeter.metrics(int16: samples)
+        XCTAssertGreaterThan(metrics.peak, 0.2)
+        XCTAssertGreaterThan(metrics.level, 0)
+        XCTAssertEqual(AudioCaptureLimits.maxDuration, 20 * 60)
+    }
+
+    func testFloatAndInt32MetersAgreeOnAmplitude() {
+        let floats: [Float] = [0, 0.5, -0.25]
+        let int32: [Int32] = [0, Int32(Int32.max / 2), -(Int32.max / 4)]
+        let floatMetrics = AudioLevelMeter.metrics(floats: floats)
+        let intMetrics = AudioLevelMeter.metrics(int32: int32)
+        XCTAssertEqual(floatMetrics.peak, 0.5, accuracy: 0.01)
+        XCTAssertEqual(intMetrics.peak, 0.5, accuracy: 0.01)
+        XCTAssertEqual(AudioLevelMeter.metrics(floats: []).peak, 0)
+    }
+
+    func testOverlayClockFreezesElapsed() {
+        let start = Date(timeIntervalSince1970: 100)
+        XCTAssertEqual(OverlayClock.format(65), "1:05")
+        XCTAssertEqual(OverlayClock.displayedElapsed(startedAt: start, frozen: 12, now: start.addingTimeInterval(40)), 12)
+        XCTAssertEqual(OverlayClock.displayedElapsed(startedAt: start, frozen: nil, now: start.addingTimeInterval(8)), 8)
+    }
+
+    func testHistoryStorePersistsLimitAndTrim() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("openflow-history-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let store = HistoryStore(fileURL: url, limit: 2)
+        try await store.append(.init(rawText: "one", cleanedText: "one"))
+        try await store.append(.init(rawText: "two", cleanedText: "two"))
+        try await store.append(.init(rawText: "three", cleanedText: "three"))
+        var loaded = await store.load()
+        XCTAssertEqual(loaded.map(\.rawText), ["three", "two"])
+        await store.setLimit(1)
+        try await store.trimToLimit()
+        loaded = await store.load()
+        XCTAssertEqual(loaded.map(\.rawText), ["three"])
+        let limit = await store.currentLimit()
+        XCTAssertEqual(limit, 1)
+        await store.setLimit(0)
+        try await store.append(.init(rawText: "four", cleanedText: "four"))
+        loaded = await store.load()
+        XCTAssertEqual(loaded.map(\.rawText), ["three"])
+    }
+
+    func testClearingHistoryExtrasRemovesLastTranscript() {
+        let suite = "openflow-tests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("hello", forKey: SessionDefaults.lastTranscriptKey)
+        SessionDefaults.clearLastTranscript(defaults)
+        XCTAssertNil(defaults.string(forKey: SessionDefaults.lastTranscriptKey))
+    }
+
+    func testFailedTakeStoreKeepsOneWavAndDeletes() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("openflow-failed-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = FailedTakeStore(directory: directory)
+        try await store.save(Data([1, 2, 3]))
+        let firstExists = await store.exists()
+        let first = await store.load()
+        XCTAssertTrue(firstExists)
+        XCTAssertEqual(first, Data([1, 2, 3]))
+        try await store.save(Data([9, 9]))
+        let second = await store.load()
+        XCTAssertEqual(second, Data([9, 9]))
+        await store.delete()
+        let afterDelete = await store.exists()
+        let loadedAfterDelete = await store.load()
+        XCTAssertFalse(afterDelete)
+        XCTAssertNil(loadedAfterDelete)
+    }
+
+    func testMeaningGuardAllowsSupportedFacts() {
+        let dictionary = [DictionaryEntry(spoken: "open flow", replacement: "OpenFlow")]
+        XCTAssertTrue(MeaningGuard.preservesFacts("Meet on Tuesday at 3.", raw: "meet on Tuesday at 3", dictionary: dictionary))
+        XCTAssertTrue(MeaningGuard.preservesFacts("Meet at 3.", raw: "meet at three", dictionary: []))
+        XCTAssertFalse(MeaningGuard.preservesFacts("Meet on Wednesday.", raw: "meet on Tuesday", dictionary: []))
+        XCTAssertNotNil(MeaningGuard.unsupportedReason("The OpenFlow build.", raw: "the build", dictionary: dictionary))
+    }
+
+    func testLearnerUsesExplicitRawSideOnlyInAPI() {
+        let fromRaw = CorrectionLearner.corrections(heard: "um open flow please", corrected: "OpenFlow please")
+        XCTAssertFalse(fromRaw.isEmpty)
+        let fromCleaned = CorrectionLearner.corrections(heard: "OpenFlow please", corrected: "OpenFlow please")
+        XCTAssertTrue(fromCleaned.isEmpty, "Training must not invent rows from an already-cleaned transcript")
     }
 }

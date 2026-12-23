@@ -266,11 +266,17 @@ public struct AppSettings: Codable, Sendable, Equatable {
 
 public actor HistoryStore {
     private let fileURL: URL
-    private let limit: Int
+    private var limit: Int
 
     public init(fileURL: URL, limit: Int = 100) {
         self.fileURL = fileURL
-        self.limit = limit
+        self.limit = max(0, limit)
+    }
+
+    public func currentLimit() -> Int { limit }
+
+    public func setLimit(_ newLimit: Int) {
+        limit = max(0, newLimit)
     }
 
     public func load() -> [TranscriptEntry] {
@@ -279,12 +285,10 @@ public actor HistoryStore {
     }
 
     public func append(_ entry: TranscriptEntry) throws {
+        guard limit > 0 else { return }
         var entries = load()
         entries.insert(entry, at: 0)
-        entries = Array(entries.prefix(limit))
-        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let data = try JSONEncoder().encode(entries)
-        try data.write(to: fileURL, options: .atomic)
+        try write(Array(entries.prefix(limit)))
     }
 
     public func clear() throws {
@@ -294,8 +298,23 @@ public actor HistoryStore {
     }
 
     public func replace(with entries: [TranscriptEntry]) throws {
+        try write(Array(entries.prefix(limit)))
+    }
+
+    public func trimToLimit() throws {
+        if limit == 0 {
+            try clear()
+            return
+        }
+        let entries = load()
+        if entries.count > limit {
+            try write(Array(entries.prefix(limit)))
+        }
+    }
+
+    private func write(_ entries: [TranscriptEntry]) throws {
         try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let data = try JSONEncoder().encode(Array(entries.prefix(limit)))
+        let data = try JSONEncoder().encode(entries)
         try data.write(to: fileURL, options: .atomic)
     }
 }

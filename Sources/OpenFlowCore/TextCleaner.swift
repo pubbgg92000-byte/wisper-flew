@@ -58,56 +58,61 @@ public struct TextCleaner: Sendable {
         snippets: [Snippet]
     ) -> String {
         var value = clean(input, options: options)
+        value = applySelfCorrections(value)
+        return applyReplacements(value, dictionary: dictionary, snippets: snippets)
+    }
 
-        // Handle the most common spoken correction pattern conservatively.
-        value = value.replacingOccurrences(
-            of: "(?i)\\b([^,.!?]+?)\\s+(?:sorry|I mean|rather)\\s+([^,.!?]+)(?=([,.!?]|$))",
-            with: "$2",
-            options: .regularExpression
-        )
-
-        for snippet in snippets where snippet.isEnabled {
-            let escaped = NSRegularExpression.escapedPattern(for: snippet.trigger)
-            value = value.replacingOccurrences(
-                of: "(?i)\\b\(escaped)\\b",
-                with: snippet.expansion,
-                options: .regularExpression
-            )
+    /// Replaces only the word immediately before "sorry" / "I mean" with the word after it.
+    /// Discourse "actually" and "rather" are left alone; "I'm sorry" is not treated as a correction.
+    public func applySelfCorrections(_ input: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: #"(?i)\b(\S+)\s+(sorry|i\s+mean)\s+(\S+)"#) else { return input }
+        let ns = input as NSString
+        let matches = regex.matches(in: input, range: NSRange(location: 0, length: ns.length))
+        var output = input
+        for match in matches.reversed() {
+            guard match.numberOfRanges >= 4,
+                  let full = Range(match.range(at: 0), in: output),
+                  let left = Range(match.range(at: 1), in: output),
+                  let right = Range(match.range(at: 3), in: output) else { continue }
+            if isApologyLeft(String(output[left])) { continue }
+            output.replaceSubrange(full, with: String(output[right]))
         }
-
-        for entry in dictionary where entry.isEnabled {
-            let escaped = NSRegularExpression.escapedPattern(for: entry.spoken)
-            value = value.replacingOccurrences(
-                of: "(?i)\\b\(escaped)\\b",
-                with: entry.replacement,
-                options: .regularExpression
-            )
-        }
-        return value
+        return output
     }
 
     /// Applies snippet expansions and dictionary replacements only, without other cleanup.
+    /// Longer spoken forms win; `$` and `\` in replacements are treated as literal text.
     public func applyReplacements(_ input: String, dictionary: [DictionaryEntry], snippets: [Snippet]) -> String {
-        var value = input
+        var rules: [(spoken: String, replacement: String)] = []
         for snippet in snippets where snippet.isEnabled && !snippet.trigger.isEmpty {
-            let escaped = NSRegularExpression.escapedPattern(for: snippet.trigger)
-            value = value.replacingOccurrences(of: "(?i)\\b\(escaped)\\b", with: NSRegularExpression.escapedTemplate(for: snippet.expansion), options: .regularExpression)
+            rules.append((snippet.trigger, snippet.expansion))
         }
-        value = applyDictionary(value, dictionary: dictionary)
+        for entry in dictionary where entry.isEnabled && !entry.spoken.isEmpty {
+            rules.append((entry.spoken, entry.replacement))
+        }
+        rules.sort { $0.spoken.count > $1.spoken.count }
+        var value = input
+        for rule in rules {
+            let pattern = "(?i)\\b\(NSRegularExpression.escapedPattern(for: rule.spoken))\\b"
+            value = value.replacingOccurrences(
+                of: pattern,
+                with: NSRegularExpression.escapedTemplate(for: rule.replacement),
+                options: .regularExpression
+            )
+        }
         return value
     }
 
     /// Replaces spoken forms with their preferred written forms (case-insensitive, whole words).
     public func applyDictionary(_ input: String, dictionary: [DictionaryEntry]) -> String {
-        var value = input
-        let entries = dictionary
-            .filter { $0.isEnabled && !$0.spoken.isEmpty }
-            .sorted { $0.spoken.count > $1.spoken.count }
-        for entry in entries {
-            let escaped = NSRegularExpression.escapedPattern(for: entry.spoken)
-            value = value.replacingOccurrences(of: "(?i)\\b\(escaped)\\b", with: NSRegularExpression.escapedTemplate(for: entry.replacement), options: .regularExpression)
-        }
-        return value
+        applyReplacements(input, dictionary: dictionary, snippets: [])
+    }
+
+    private func isApologyLeft(_ word: String) -> Bool {
+        let folded = word.trimmingCharacters(in: .punctuationCharacters)
+            .folding(options: .caseInsensitive, locale: .current)
+            .replacingOccurrences(of: "’", with: "'")
+        return folded == "i" || folded == "i'm" || folded == "im"
     }
 }
 

@@ -9,12 +9,20 @@ final class AppModel: ObservableObject {
         didSet {
             guard settings != oldValue else { return }
             saveSettings()
-            if settings.historyLimit != oldValue.historyLimit { Task { await reloadHistory() } }
+            if settings.historyLimit != oldValue.historyLimit {
+                Task {
+                    await historyStore.setLimit(settings.historyLimit)
+                    try? await historyStore.trimToLimit()
+                    await reloadHistory()
+                }
+            }
         }
     }
     @Published var history: [TranscriptEntry] = []
     @Published var stateText = "Ready"
     @Published var isRecording = false
+    @Published var dictationPhase: DictationPhase = .idle
+    @Published var failedTakeAvailable = false
     @Published var permissionRevision = 0
     @Published var launchAtLoginNote: String?
     @Published var permissionWarning: String?
@@ -34,6 +42,7 @@ final class AppModel: ObservableObject {
     var onSettingsChanged: (() -> Void)?
     var onStartStop: (() -> Void)?
     var onCancel: (() -> Void)?
+    var onRetryFailedTake: (() -> Void)?
     var requestDashboard: (() -> Void)?
     /// Called when a Settings shortcut recorder starts/stops capturing, so global shortcuts pause.
     var onShortcutRecording: ((Bool) -> Void)?
@@ -43,7 +52,6 @@ final class AppModel: ObservableObject {
 
     init(appSupportURL: URL) {
         settingsURL = appSupportURL.appendingPathComponent("settings.json")
-        historyStore = HistoryStore(fileURL: appSupportURL.appendingPathComponent("history.json"), limit: 500)
         var loaded: AppSettings
         if let data = try? Data(contentsOf: settingsURL),
            let decoded = try? JSONDecoder().decode(AppSettings.self, from: data) {
@@ -64,6 +72,7 @@ final class AppModel: ObservableObject {
             loaded.shortcuts = .defaults
             UserDefaults.standard.set(true, forKey: "didAdoptFnHoldShortcut")
         }
+        historyStore = HistoryStore(fileURL: appSupportURL.appendingPathComponent("history.json"), limit: loaded.historyLimit)
         settings = loaded
         if migrateShortcut { saveSettings() }
         refreshKeys()
@@ -189,15 +198,15 @@ final class AppModel: ObservableObject {
     func clearHistory() async {
         try? await historyStore.clear()
         history = []
+        SessionDefaults.clearLastTranscript(.standard)
     }
 
-    /// Remembers wording fixes from a corrected transcript and applies them on later dictations.
+    /// Remembers wording fixes from an explicit History train/save, using only the raw transcript.
     @discardableResult
     func trainCorrection(for entry: TranscriptEntry, corrected: String) async -> Int {
         let written = corrected.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !written.isEmpty else { return 0 }
         let learned = CorrectionLearner.corrections(heard: entry.rawText, corrected: written)
-            + CorrectionLearner.corrections(heard: entry.cleanedText, corrected: written)
         var unique: [LearnedCorrection] = []
         for item in learned where !unique.contains(where: { $0.spoken.caseInsensitiveCompare(item.spoken) == .orderedSame }) {
             unique.append(item)

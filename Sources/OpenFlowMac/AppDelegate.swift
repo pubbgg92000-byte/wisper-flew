@@ -9,7 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var dashboardWindow: NSWindow?
     private lazy var model = AppModel(appSupportURL: Self.appSupportURL)
-    private lazy var controller = DictationController(model: model)
+    private lazy var controller = DictationController(model: model, appSupportURL: Self.appSupportURL)
     private let hotkeys = HotkeyMonitor()
     private var permissionTimer: Timer?
     private var lastSettings: AppSettings?
@@ -23,6 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         configureMenu()
         model.onStartStop = { [weak self] in self?.controller.toggleFromUI() }
         model.onCancel = { [weak self] in self?.controller.cancelFromUI() }
+        model.onRetryFailedTake = { [weak self] in self?.controller.retryFailedTake() }
         model.requestDashboard = { [weak self] in self?.showDashboard() }
         model.onShortcutRecording = { [weak self] recording in self?.hotkeys.isPaused = recording }
         model.onSettingsChanged = { [weak self] in self?.settingsChanged() }
@@ -85,6 +86,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(withTitle: "Open OpenFlow…", action: #selector(showDashboard), keyEquivalent: "o")
         menu.addItem(withTitle: "Start Dictation", action: #selector(toggleFromMenu), keyEquivalent: "")
         menu.addItem(withTitle: "Cancel Dictation", action: #selector(cancelFromMenu), keyEquivalent: "")
+        menu.addItem(withTitle: "Retry Last Recording", action: #selector(retryFromMenu), keyEquivalent: "")
         menu.addItem(withTitle: "Paste Last Transcript", action: #selector(pasteLast), keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit OpenFlow", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -97,7 +99,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let phase = controller.phase
         statusItem.menu?.item(at: 1)?.title = phase == .recording ? "Stop Dictation" : "Start Dictation"
         statusItem.menu?.item(at: 1)?.isEnabled = phase != .processing
-        statusItem.menu?.item(at: 2)?.isEnabled = phase != .idle
+        statusItem.menu?.item(at: 2)?.isEnabled = phase != .idle || model.failedTakeAvailable
+        statusItem.menu?.item(at: 3)?.isEnabled = phase == .idle && model.failedTakeAvailable
         let symbol: String
         switch phase {
         case .idle: symbol = "waveform"
@@ -125,10 +128,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func toggleFromMenu() { controller.toggleFromUI() }
     @objc private func cancelFromMenu() { controller.cancelFromUI() }
+    @objc private func retryFromMenu() { controller.retryFailedTake() }
 
     @objc private func pasteLast() {
-        guard let value = UserDefaults.standard.string(forKey: "lastTranscript"), !value.isEmpty else { return }
-        _ = TextInserter().insert(value, autoPaste: true, restoreClipboard: model.settings.restoreClipboard)
+        guard let value = UserDefaults.standard.string(forKey: SessionDefaults.lastTranscriptKey), !value.isEmpty else { return }
+        Task { @MainActor in
+            _ = await TextInserter().insert(value, autoPaste: true, restoreClipboard: model.settings.restoreClipboard)
+        }
     }
 
     // MARK: Login item & permissions

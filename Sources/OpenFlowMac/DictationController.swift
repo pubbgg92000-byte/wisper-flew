@@ -5,28 +5,35 @@ import os
 /// Orchestrates one dictation: shortcut → record → transcribe → clean up / command → insert → history.
 @MainActor
 final class DictationController {
-    enum Phase: Equatable { case idle, recording, processing }
-
     private let model: AppModel
     private let recorder = AudioRecorder()
     private let overlay = OverlayController()
     private let inserter = TextInserter()
+    private let failedTakes: FailedTakeStore
     private let logger = Logger(subsystem: "dev.openflow.mac", category: "dictation")
     private var machine = HotkeyStateMachine()
 
-    private(set) var phase: Phase = .idle { didSet { onPhaseChange?(phase) } }
+    private(set) var phase: DictationPhase = .idle {
+        didSet {
+            model.dictationPhase = phase
+            model.isRecording = phase == .recording
+            onPhaseChange?(phase)
+        }
+    }
     private var context: AppContext?
     private var commandMode = false
     private var commandSelection: String?
     private var processingTask: Task<Void, Never>?
     private var feedbackWork: DispatchWorkItem?
     private var tailWork: DispatchWorkItem?
+    private var generation = 0
+    private var capturedGeneration: Int?
     /// App the user was typing in. OpenFlow itself is never the paste target.
     private var targetPID: pid_t?
     private var lastExternalPID: pid_t?
     private var activationObserver: NSObjectProtocol?
 
-    var onPhaseChange: ((Phase) -> Void)?
+    var onPhaseChange: ((DictationPhase) -> Void)?
 
     /// Keep the microphone open after the key is released so the last word is not cut off.
     static let releaseTail: TimeInterval = 0.45
@@ -35,10 +42,14 @@ final class DictationController {
     /// Peak sample level below this is treated as silence.
     static let silencePeak: Float = 0.012
 
-    init(model: AppModel) {
+    init(model: AppModel, appSupportURL: URL) {
         self.model = model
+        self.failedTakes = FailedTakeStore(directory: appSupportURL)
         recorder.onLevel = { [weak self] level in
             MainActor.assumeIsolated { self?.overlay.push(level: level) }
+        }
+        recorder.onCapReached = { [weak self] in
+            MainActor.assumeIsolated { self?.handleDurationCap() }
         }
         activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
@@ -50,9 +61,12 @@ final class DictationController {
                 self.lastExternalPID = app.processIdentifier
             }
         }
+        Task { await refreshFailedTakeAvailability() }
     }
 
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    private var cancelHint: String { "\(ShortcutText.cancel(model.settings)) to cancel" }
 
     // MARK: Shortcut events
 
@@ -68,12 +82,12 @@ final class DictationController {
 
     func escape() {
         if tailWork != nil || phase == .processing {
-            tailWork?.cancel()
-            tailWork = nil
-            processingTask?.cancel()
-            processingTask = nil
-            recorder.cancel()
-            finishVisuals(state: .error("Cancelled"), status: "Cancelled")
+            abortGeneration(status: "Cancelled")
+            return
+        }
+        if phase == .idle, model.failedTakeAvailable {
+            Task { await discardFailedTake() }
+            model.stateText = "Retry discarded"
             return
         }
         perform(machine.escape())
@@ -87,7 +101,7 @@ final class DictationController {
     func commandModifierChanged(_ held: Bool) {
         guard phase == .recording, held, model.settings.commandModeEnabled, !commandMode else { return }
         commandMode = true
-        overlay.update(machine.isLocked ? .locked : .command)
+        overlay.update(.command)
         model.stateText = "Command mode — say how to change the selected text"
     }
 
@@ -100,7 +114,7 @@ final class DictationController {
             startRecording(command: false)
             if phase == .recording {
                 overlay.update(.locked)
-                model.stateText = "Hands-free — press the hands-free shortcut again to finish, Esc to cancel"
+                model.stateText = "Hands-free — press the hands-free shortcut again to finish, \(cancelHint)"
             }
         case .recording:
             machine.reset()
@@ -128,6 +142,11 @@ final class DictationController {
 
     func cancelFromUI() {
         if phase == .processing { escape(); return }
+        if phase == .idle, model.failedTakeAvailable {
+            Task { await discardFailedTake() }
+            model.stateText = "Retry discarded"
+            return
+        }
         machine.reset()
         cancelRecording(status: "Dictation cancelled")
     }
@@ -135,6 +154,41 @@ final class DictationController {
     func resetShortcutState() {
         guard phase == .idle else { return }
         machine.reset()
+    }
+
+    func retryFailedTake() {
+        guard phase == .idle else { return }
+        processingTask?.cancel()
+        generation += 1
+        let gen = generation
+        phase = .processing
+        model.stateText = "Retrying last recording…"
+        overlay.model.hint = cancelHint
+        overlay.show(.transcribing("Retrying…"))
+        processingTask = Task { [weak self] in
+            guard let self else { return }
+            guard let wav = await self.failedTakes.load(), !wav.isEmpty else {
+                self.setFailedTakeAvailable(false)
+                self.finishVisuals(generation: gen, state: .error("Nothing to retry"), status: "No saved recording to retry")
+                return
+            }
+            let audio = RecordedAudio(
+                wav: wav,
+                duration: max(Self.minimumDuration, WAVEncoder.duration(sampleCount: wav.count / 2, sampleRate: AudioRecorder.sampleRate)),
+                peak: 1,
+                hitDurationCap: false
+            )
+            await self.process(
+                audio: audio,
+                settings: self.model.settings,
+                provider: self.model.effectiveProvider,
+                apiKey: KeychainStore.apiKey(for: self.model.effectiveProvider),
+                context: nil,
+                isCommand: false,
+                selection: nil,
+                generation: gen
+            )
+        }
     }
 
     // MARK: State machine actions
@@ -151,7 +205,7 @@ final class DictationController {
             cancelRecording(status: phase == .recording ? "Hold the shortcut to talk, or double-tap it for hands-free" : "Dictation cancelled", quiet: true)
         case .lock:
             overlay.update(.locked)
-            model.stateText = "Hands-free — press the shortcut again to finish, Esc to cancel"
+            model.stateText = "Hands-free — press the shortcut again to finish, \(cancelHint)"
             playStartSoundIfNeeded()
         case .scheduleTapCheck:
             let window = machine.doubleTapWindow
@@ -195,12 +249,12 @@ final class DictationController {
             if case RecorderError.microphoneDenied = error { model.requestDashboard?() }
             return
         }
+        generation += 1
+        capturedGeneration = nil
         phase = .recording
-        model.isRecording = true
         model.stateText = commandMode ? "Command mode — say how to change the selected text" : "Listening…"
-        overlay.model.hint = "Esc to cancel"
+        overlay.model.hint = cancelHint
         overlay.show(commandMode ? .command : .listening)
-        // Delay the start sound so quick accidental taps stay silent.
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated { self?.playStartSoundIfNeeded() }
         }
@@ -219,9 +273,31 @@ final class DictationController {
         feedbackWork?.cancel(); feedbackWork = nil
         recorder.cancel()
         phase = .idle
-        model.isRecording = false
         model.stateText = status
         overlay.hide()
+    }
+
+    private func abortGeneration(status: String) {
+        tailWork?.cancel()
+        tailWork = nil
+        generation += 1
+        processingTask?.cancel()
+        processingTask = nil
+        recorder.cancel()
+        Task { await discardFailedTake() }
+        finishVisuals(generation: generation, state: .error("Cancelled"), status: status)
+    }
+
+    private func handleDurationCap() {
+        tailWork?.cancel(); tailWork = nil
+        guard phase == .recording || (phase == .processing && capturedGeneration == nil) else { return }
+        feedbackWork?.cancel(); feedbackWork = nil
+        machine.reset()
+        if phase == .recording { phase = .processing }
+        model.stateText = "Reached the 20-minute limit — transcribing what was kept"
+        overlay.model.hint = cancelHint
+        overlay.update(.transcribing("Hit 20 min limit — transcribing…"))
+        captureAndTranscribe()
     }
 
     private func stopAndProcess() {
@@ -229,6 +305,8 @@ final class DictationController {
         feedbackWork?.cancel(); feedbackWork = nil
         phase = .processing
         model.stateText = "Catching the last words…"
+        overlay.model.hint = cancelHint
+        overlay.update(.transcribing("Transcribing…"))
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
                 guard let self else { return }
@@ -241,8 +319,10 @@ final class DictationController {
     }
 
     private func captureAndTranscribe() {
+        guard capturedGeneration == nil else { return }
         let audio = recorder.stop()
-        model.isRecording = false
+        capturedGeneration = generation
+        let gen = generation
         guard audio.duration >= Self.minimumDuration else {
             phase = .idle
             model.stateText = "Too short — hold the shortcut while you speak"
@@ -251,7 +331,7 @@ final class DictationController {
         }
         guard audio.peak >= Self.silencePeak else {
             phase = .idle
-            finishVisuals(state: .error("No speech detected"), status: "No speech detected — check your microphone input")
+            finishVisuals(generation: gen, state: .error("No speech detected"), status: "No speech detected — check your microphone input")
             return
         }
         phase = .processing
@@ -261,25 +341,34 @@ final class DictationController {
         let isCommand = commandMode
         let context = self.context
         var selection = commandSelection
-        overlay.update(.processing(provider == .appleOnDevice ? "Transcribing on device…" : "Transcribing…"))
-        model.stateText = "Processing…"
+        Task { await self.discardFailedTake() }
+        let transcribeMessage: String
+        if audio.hitDurationCap {
+            transcribeMessage = "Hit 20 min limit — transcribing…"
+            model.stateText = "Reached the 20-minute limit — transcribing what was kept"
+        } else {
+            transcribeMessage = provider == .appleOnDevice ? "Transcribing on device…" : "Transcribing…"
+            model.stateText = transcribeMessage
+        }
+        overlay.model.hint = cancelHint
+        overlay.update(.transcribing(transcribeMessage))
 
         processingTask = Task { [weak self] in
             guard let self else { return }
             if isCommand, selection == nil {
                 selection = await self.inserter.copySelection()
             }
-            await self.process(audio: audio, settings: settings, provider: provider, apiKey: apiKey, context: context, isCommand: isCommand, selection: selection)
+            await self.process(audio: audio, settings: settings, provider: provider, apiKey: apiKey, context: context, isCommand: isCommand, selection: selection, generation: gen)
         }
     }
 
-    private func process(audio: RecordedAudio, settings: AppSettings, provider: AIProvider, apiKey: String?, context: AppContext?, isCommand: Bool, selection: String?) async {
+    private func process(audio: RecordedAudio, settings: AppSettings, provider: AIProvider, apiKey: String?, context: AppContext?, isCommand: Bool, selection: String?, generation gen: Int) async {
+        guard stillCurrent(gen) else { return }
         let client: OpenAICompatibleClient? = {
             guard let apiKey, let base = ProviderCatalog.baseURL(for: provider) else { return nil }
             return OpenAICompatibleClient(baseURL: base, apiKey: apiKey)
         }()
 
-        // 1. Transcription
         var raw: String
         var engineParts: [String] = []
         do {
@@ -294,10 +383,10 @@ final class DictationController {
                     )
                     engineParts.append("\(ProviderCatalog.displayName(for: provider)) \(settings.transcriptionModel(for: provider))")
                 } catch {
-                    guard !Task.isCancelled else { return }
+                    guard stillCurrent(gen) else { return }
                     logger.error("Cloud transcription failed: \(error.localizedDescription, privacy: .public)")
                     guard settings.appleSpeechFallback, AppleSpeechTranscriber.isAuthorized else { throw error }
-                    update(.processing("Cloud failed — transcribing on device…"))
+                    update(.transcribing("Cloud failed — transcribing on device…"), generation: gen)
                     raw = try await AppleSpeechTranscriber.transcribe(wav: audio.wav, localeIdentifier: settings.localeIdentifier)
                     engineParts.append("Apple on-device (cloud failed)")
                 }
@@ -306,15 +395,17 @@ final class DictationController {
                 engineParts.append("Apple on-device")
             }
         } catch {
-            guard !Task.isCancelled else { return }
+            guard stillCurrent(gen) else { return }
             logger.error("Transcription failed: \(error.localizedDescription, privacy: .public)")
-            finishVisuals(state: .error("Transcription failed"), status: "Transcription failed: \(error.localizedDescription)")
+            await keepFailedTake(audio.wav)
+            finishVisuals(generation: gen, state: .error("Transcription failed — Retry"), status: "Transcription failed: \(error.localizedDescription). Retry keeps this recording once.")
             return
         }
-        guard !Task.isCancelled else { return }
+        guard stillCurrent(gen) else { return }
         raw = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else {
-            finishVisuals(state: .error("No speech recognized"), status: "No speech recognized")
+            await keepFailedTake(audio.wav)
+            finishVisuals(generation: gen, state: .error("No speech recognized — Retry"), status: "No speech recognized. Retry keeps this recording once.")
             return
         }
 
@@ -323,39 +414,37 @@ final class DictationController {
             return { messages in try await client.chat(model: model, messages: messages, timeout: 20) }
         }
 
-        // 2a. Command mode: rewrite the selection.
         if isCommand {
             guard let selection, !selection.isEmpty else {
-                // Nothing selected: fall through to normal dictation.
-                await finishDictation(raw: raw, settings: settings, provider: provider, chat: chat, context: context, engineParts: engineParts, note: "No text was selected, so it was inserted as dictation.")
+                await finishDictation(raw: raw, settings: settings, provider: provider, chat: chat, context: context, engineParts: engineParts, note: "No text was selected, so it was inserted as dictation.", generation: gen)
                 return
             }
             guard let chat else {
-                finishVisuals(state: .error("Command mode needs an API key"), status: "Command mode needs a Groq or OpenAI key (OpenFlow → AI).")
+                finishVisuals(generation: gen, state: .error("Command mode needs an API key"), status: "Command mode needs a Groq or OpenAI key (OpenFlow → AI).")
                 return
             }
-            update(.processing("Applying “\(String(raw.prefix(40)))”…"))
+            update(.refining, generation: gen)
             do {
                 let output = try await CleanupEngine.command(instruction: raw, selection: selection, settings: settings, context: context, chat: chat)
-                guard !Task.isCancelled else { return }
+                guard stillCurrent(gen) else { return }
                 engineParts.append(settings.cleanupModel(for: provider))
-                deliver(text: output, raw: raw, settings: settings, context: context, mode: "command", engine: engineParts.joined(separator: " → "), note: nil)
+                await deliver(text: output, raw: raw, settings: settings, context: context, mode: "command", engine: engineParts.joined(separator: " → "), note: nil, generation: gen)
             } catch {
-                guard !Task.isCancelled else { return }
-                finishVisuals(state: .error("Command failed"), status: "Command failed: \(error.localizedDescription). The selection was not changed.")
+                guard stillCurrent(gen) else { return }
+                finishVisuals(generation: gen, state: .error("Command failed"), status: "Command failed: \(error.localizedDescription). The selection was not changed.")
             }
             return
         }
 
-        // 2b. Dictation cleanup.
-        await finishDictation(raw: raw, settings: settings, provider: provider, chat: chat, context: context, engineParts: engineParts, note: nil)
+        await finishDictation(raw: raw, settings: settings, provider: provider, chat: chat, context: context, engineParts: engineParts, note: audio.hitDurationCap ? "Stopped at the 20-minute limit." : nil, generation: gen)
     }
 
-    private func finishDictation(raw: String, settings: AppSettings, provider: AIProvider, chat: CleanupEngine.Chat?, context: AppContext?, engineParts: [String], note: String?) async {
+    private func finishDictation(raw: String, settings: AppSettings, provider: AIProvider, chat: CleanupEngine.Chat?, context: AppContext?, engineParts: [String], note: String?, generation gen: Int) async {
+        guard stillCurrent(gen) else { return }
         var parts = engineParts
-        if settings.cleanupLevel != .none, chat != nil { update(.processing("Polishing…")) }
+        if settings.cleanupLevel != .none, chat != nil { update(.refining, generation: gen) }
         let outcome = await CleanupEngine.cleanup(raw: raw, settings: settings, context: context, chat: chat, timeout: 8)
-        guard !Task.isCancelled else { return }
+        guard stillCurrent(gen) else { return }
         if outcome.usedAI {
             parts.append(settings.cleanupModel(for: provider))
         } else if settings.cleanupLevel != .none {
@@ -366,42 +455,83 @@ final class DictationController {
         }
         var finalNote = note
         if !outcome.usedAI, chat != nil, let reason = outcome.fallbackReason, settings.cleanupLevel != .none {
-            finalNote = "AI cleanup skipped (\(reason)); used local cleanup."
+            let fallback = "AI cleanup skipped (\(reason)); used local cleanup."
+            finalNote = finalNote.map { "\($0) \(fallback)" } ?? fallback
         }
-        deliver(text: outcome.text, raw: raw, settings: settings, context: context, mode: "dictation", engine: parts.joined(separator: " → "), note: finalNote)
+        await deliver(text: outcome.text, raw: raw, settings: settings, context: context, mode: "dictation", engine: parts.joined(separator: " → "), note: finalNote, generation: gen)
     }
 
-    private func deliver(text: String, raw: String, settings: AppSettings, context: AppContext?, mode: String, engine: String, note: String?) {
+    private func deliver(text: String, raw: String, settings: AppSettings, context: AppContext?, mode: String, engine: String, note: String?, generation gen: Int) async {
+        guard stillCurrent(gen) else { return }
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            finishVisuals(state: .error("Nothing to insert"), status: "Nothing to insert")
+            finishVisuals(generation: gen, state: .error("Nothing to insert"), status: "Nothing to insert")
             return
         }
-        UserDefaults.standard.set(text, forKey: "lastTranscript")
-        let outcome = inserter.insert(text, autoPaste: settings.automaticPaste, restoreClipboard: settings.restoreClipboard, targetPID: targetPID)
-        Task { await model.appendHistory(raw: raw, cleaned: text, appName: context?.appName, mode: mode, engine: engine) }
-        if settings.soundEnabled { NSSound(named: "Pop")?.play() }
+        update(.inserting, generation: gen)
+        let outcome = await inserter.insert(text, autoPaste: settings.automaticPaste, restoreClipboard: settings.restoreClipboard, targetPID: targetPID)
+        guard stillCurrent(gen) else { return }
+        switch outcome {
+        case .skipped:
+            return
+        case .pasted, .copiedOnly:
+            UserDefaults.standard.set(text, forKey: SessionDefaults.lastTranscriptKey)
+            Task { await model.appendHistory(raw: raw, cleaned: text, appName: context?.appName, mode: mode, engine: engine) }
+            await discardFailedTake()
+            if settings.soundEnabled { NSSound(named: "Pop")?.play() }
+        }
         switch outcome {
         case .pasted:
-            let base = mode == "command" ? "Replaced selection and copied it" : "Inserted text and copied it"
-            finishVisuals(state: .success(mode == "command" ? "Edited" : "Inserted"), status: note.map { "\(base). \($0)" } ?? base, delay: 0.6)
+            let base = mode == "command" ? "Replaced selection" : "Inserted text"
+            finishVisuals(generation: gen, state: .success(mode == "command" ? "Edited" : "Inserted"), status: note.map { "\(base). \($0)" } ?? base, delay: 0.6)
         case .copiedOnly(let message):
-            finishVisuals(state: .error("Copied — press ⌘V"), status: message, delay: 2.5)
+            finishVisuals(generation: gen, state: .error("Copied — press ⌘V"), status: message, delay: 2.5)
             if !SystemPermission.canPostEvents { model.permissionWarning = message }
+        case .skipped:
+            break
         }
     }
 
-    private func update(_ state: OverlayState) {
-        guard phase == .processing else { return }
+    private func stillCurrent(_ gen: Int) -> Bool {
+        gen == generation && !Task.isCancelled
+    }
+
+    private func update(_ state: OverlayState, generation gen: Int) {
+        guard stillCurrent(gen), phase == .processing else { return }
         overlay.update(state)
     }
 
-    private func finishVisuals(state: OverlayState, status: String, delay: TimeInterval = 2.0) {
+    private func finishVisuals(generation gen: Int, state: OverlayState, status: String, delay: TimeInterval = 2.0) {
+        guard gen == generation else { return }
         phase = .idle
         processingTask = nil
-        model.isRecording = false
         model.stateText = status
         overlay.update(state)
         overlay.hide(after: delay)
+    }
+
+    private func keepFailedTake(_ wav: Data) async {
+        guard !wav.isEmpty else { return }
+        do {
+            try await failedTakes.save(wav)
+            setFailedTakeAvailable(true)
+        } catch {
+            logger.error("Could not keep failed recording: \(error.localizedDescription, privacy: .public)")
+            setFailedTakeAvailable(false)
+        }
+    }
+
+    private func discardFailedTake() async {
+        await failedTakes.delete()
+        setFailedTakeAvailable(false)
+    }
+
+    private func refreshFailedTakeAvailability() async {
+        setFailedTakeAvailable(await failedTakes.exists())
+    }
+
+    private func setFailedTakeAvailable(_ value: Bool) {
+        model.failedTakeAvailable = value
+        onPhaseChange?(phase)
     }
 
     private func shortMessage(_ text: String) -> String {

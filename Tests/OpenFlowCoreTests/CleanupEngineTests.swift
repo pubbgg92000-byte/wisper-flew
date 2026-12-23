@@ -77,6 +77,42 @@ final class CleanupEngineTests: XCTestCase {
         XCTAssertFalse(messages[1].content.contains("Xcode"))
     }
 
+    func testFallsBackWhenModelChangesWeekdayNumberOrDictionaryTerm() async {
+        var settings = AppSettings()
+        settings.dictionary = [DictionaryEntry(spoken: "open flow", replacement: "OpenFlow")]
+
+        let weekday = await CleanupEngine.cleanup(raw: "meet on Tuesday", settings: settings, context: nil, chat: { _ in
+            "Meet on Wednesday."
+        })
+        XCTAssertFalse(weekday.usedAI)
+        XCTAssertEqual(weekday.text, "Meet on Tuesday")
+        XCTAssertTrue(weekday.fallbackReason?.contains("weekday") ?? false)
+
+        let number = await CleanupEngine.cleanup(raw: "meet at 3", settings: settings, context: nil, chat: { _ in
+            "Meet at 4."
+        })
+        XCTAssertFalse(number.usedAI)
+        XCTAssertEqual(number.text, "Meet at 3")
+
+        let inventedTerm = await CleanupEngine.cleanup(raw: "the build is done", settings: settings, context: nil, chat: { _ in
+            "The OpenFlow build is done."
+        })
+        XCTAssertFalse(inventedTerm.usedAI)
+        XCTAssertEqual(inventedTerm.text, "The build is done")
+
+        let spokenNumber = await CleanupEngine.cleanup(raw: "meet at three", settings: settings, context: nil, chat: { _ in
+            "Meet at 3."
+        })
+        XCTAssertTrue(spokenNumber.usedAI)
+        XCTAssertEqual(spokenNumber.text, "Meet at 3.")
+
+        let supportedTerm = await CleanupEngine.cleanup(raw: "the open flow build is done", settings: settings, context: nil, chat: { _ in
+            "The OpenFlow build is done."
+        })
+        XCTAssertTrue(supportedTerm.usedAI)
+        XCTAssertEqual(supportedTerm.text, "The OpenFlow build is done.")
+    }
+
     func testCommandAppliesInstruction() async throws {
         let recorder = Recorder()
         let result = try await CleanupEngine.command(instruction: "make this more formal", selection: "hey can u send it", settings: AppSettings(), context: nil, chat: { messages in

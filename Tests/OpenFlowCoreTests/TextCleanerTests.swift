@@ -51,9 +51,64 @@ final class TextCleanerTests: XCTestCase {
         XCTAssertEqual(result, "OpenFlow Thanks,\nArvind")
     }
 
-    func testSimpleSpokenCorrection() {
+    func testShortSpanSpokenCorrectionKeepsLeadingWords() {
         let result = TextCleaner().clean("meet on Tuesday sorry Wednesday", dictionary: [], snippets: [])
-        XCTAssertEqual(result, "Wednesday")
+        XCTAssertEqual(result, "Meet on Wednesday")
+    }
+
+    func testDiscourseActuallyAndRatherSurvive() {
+        XCTAssertEqual(
+            TextCleaner().clean("I actually enjoyed the movie", dictionary: [], snippets: []),
+            "I actually enjoyed the movie"
+        )
+        XCTAssertEqual(
+            TextCleaner().applySelfCorrections("I actually enjoyed the movie"),
+            "I actually enjoyed the movie"
+        )
+        XCTAssertEqual(
+            TextCleaner().clean("I'd rather wait until Friday", dictionary: [], snippets: []),
+            "I'd rather wait until Friday"
+        )
+        XCTAssertEqual(
+            TextCleaner().applySelfCorrections("I'd rather wait until Friday"),
+            "I'd rather wait until Friday"
+        )
+    }
+
+    func testApologyIsNotASelfCorrection() {
+        XCTAssertEqual(
+            TextCleaner().applySelfCorrections("I'm sorry about that"),
+            "I'm sorry about that"
+        )
+    }
+
+    func testReplacementsPreferLongerSpokenFormsAndEscapeDollars() {
+        let dictionary = [
+            DictionaryEntry(spoken: "flow", replacement: "Wrong"),
+            DictionaryEntry(spoken: "open flow", replacement: "OpenFlow"),
+            DictionaryEntry(spoken: "price", replacement: "$100")
+        ]
+        let snippets = [Snippet(trigger: "my sign off", expansion: "Thanks $1")]
+        let cleaner = TextCleaner()
+        XCTAssertEqual(cleaner.applyReplacements("open flow", dictionary: dictionary, snippets: []), "OpenFlow")
+        XCTAssertEqual(cleaner.applyDictionary("the price is fair", dictionary: dictionary), "the $100 is fair")
+        XCTAssertEqual(
+            cleaner.applyReplacements("my sign off", dictionary: [], snippets: snippets),
+            "Thanks $1"
+        )
+        XCTAssertEqual(
+            cleaner.clean("open flow my sign off", dictionary: dictionary, snippets: snippets),
+            "OpenFlow Thanks $1"
+        )
+    }
+
+    func testHistoryLimitRoundTripsInSettings() throws {
+        var settings = AppSettings()
+        settings.historyLimit = 25
+        let decoded = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
+        XCTAssertEqual(decoded.historyLimit, 25)
+        let missing = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
+        XCTAssertEqual(missing.historyLimit, 100)
     }
 
     func testLearnsOnlyTheWordsThatChanged() {

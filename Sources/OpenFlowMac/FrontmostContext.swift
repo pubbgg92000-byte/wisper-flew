@@ -22,8 +22,30 @@ enum FrontmostContext {
     static func selectedText(in axApp: AXUIElement) -> String? {
         guard let focused: AXUIElement = copy(axApp, kAXFocusedUIElementAttribute) else { return nil }
         AXUIElementSetMessagingTimeout(focused, 0.25)
+        if isSecure(focused) { return nil }
         guard let text: String = copy(focused, kAXSelectedTextAttribute) else { return nil }
         return text.isEmpty ? nil : text
+    }
+
+    /// True when the focused control is a password / secure text field.
+    static func focusedFieldIsSecure() -> Bool {
+        guard SystemPermission.accessibilityTrusted else { return false }
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, 0.25)
+        guard let focused: AXUIElement = copy(system, kAXFocusedUIElementAttribute) else { return false }
+        return isSecure(focused)
+    }
+
+    static func isSecure(_ element: AXUIElement) -> Bool {
+        if let subrole: String = copy(element, kAXSubroleAttribute),
+           subrole == kAXSecureTextFieldSubrole || subrole.localizedCaseInsensitiveContains("secure") {
+            return true
+        }
+        if let role: String = copy(element, kAXRoleAttribute),
+           role == "AXSecureTextField" || role.localizedCaseInsensitiveContains("secure") {
+            return true
+        }
+        return false
     }
 
     /// Inserts `text` at the caret in the focused text field, or replaces the current selection.
@@ -37,9 +59,7 @@ enum FrontmostContext {
         AXUIElementGetPid(focused, &pid)
         if pid == ProcessInfo.processInfo.processIdentifier { return false }
         AXUIElementSetMessagingTimeout(focused, 0.35)
-        if let subrole: String = copy(focused, kAXSubroleAttribute), subrole == kAXSecureTextFieldSubrole {
-            return false
-        }
+        if isSecure(focused) { return false }
         let beforeValue: String? = copy(focused, kAXValueAttribute)
         let beforeSelected: String? = copy(focused, kAXSelectedTextAttribute)
         guard AXUIElementSetAttributeValue(focused, kAXSelectedTextAttribute as CFString, text as CFTypeRef) == .success else { return false }

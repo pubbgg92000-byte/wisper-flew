@@ -8,14 +8,18 @@ struct HomeView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 18) {
-                Image(systemName: model.isRecording ? "waveform.circle.fill" : "waveform.circle")
+                Image(systemName: homeSymbol)
                     .font(.system(size: 60))
-                    .foregroundStyle(model.isRecording ? Color.red : Color.accentColor)
-                    .accessibilityLabel(model.isRecording ? "Recording" : "Ready")
-                Text(model.isRecording ? "Listening…" : "OpenFlow is ready").font(.largeTitle.bold())
+                    .foregroundStyle(model.dictationPhase == .recording ? Color.red : Color.accentColor)
+                    .accessibilityLabel(homeAccessibility)
+                Text(homeHeadline).font(.largeTitle.bold())
                 Text(model.stateText).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                Button(model.isRecording ? "Stop Dictation" : "Start Dictation") { model.onStartStop?() }
+                Button(homeButtonTitle) { model.onStartStop?() }
                     .buttonStyle(.borderedProminent).controlSize(.large)
+                    .disabled(model.dictationPhase == .processing)
+                if model.failedTakeAvailable, model.dictationPhase == .idle {
+                    Button("Retry last recording") { model.onRetryFailedTake?() }
+                }
 
                 howTo
                 Label(model.engineSummary, systemImage: model.effectiveProvider == .appleOnDevice ? "lock.laptopcomputer" : "cloud")
@@ -28,6 +32,38 @@ struct HomeView: View {
             }
             .padding(24)
             .frame(maxWidth: .infinity)
+        }
+    }
+
+    private var homeHeadline: String {
+        switch model.dictationPhase {
+        case .idle: "OpenFlow is ready"
+        case .recording: "Listening…"
+        case .processing: "Working…"
+        }
+    }
+
+    private var homeAccessibility: String {
+        switch model.dictationPhase {
+        case .idle: "Ready"
+        case .recording: "Recording"
+        case .processing: "Processing"
+        }
+    }
+
+    private var homeSymbol: String {
+        switch model.dictationPhase {
+        case .idle: "waveform.circle"
+        case .recording: "waveform.circle.fill"
+        case .processing: "ellipsis.circle.fill"
+        }
+    }
+
+    private var homeButtonTitle: String {
+        switch model.dictationPhase {
+        case .idle: "Start Dictation"
+        case .recording: "Stop Dictation"
+        case .processing: "Working…"
         }
     }
 
