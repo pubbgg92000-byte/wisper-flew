@@ -9,15 +9,24 @@ final class AppModel: ObservableObject {
         didSet {
             guard settings != oldValue else { return }
             saveSettings()
-            if settings.historyLimit != oldValue.historyLimit { Task { await reloadHistory() } }
+            if settings.historyLimit != oldValue.historyLimit {
+                let newLimit = settings.historyLimit
+                Task {
+                    try? await historyStore.setLimit(newLimit)
+                    await reloadHistory()
+                }
+            }
         }
     }
     @Published var history: [TranscriptEntry] = []
+    @Published var phase: DictationPhase = .idle
     @Published var stateText = "Ready"
-    @Published var isRecording = false
+    @Published private(set) var hasFailedAudio = false
     @Published var permissionRevision = 0
     @Published var launchAtLoginNote: String?
     @Published var permissionWarning: String?
+
+    var isRecording: Bool { phase.isListening }
 
     // Live permission state (refreshed on a timer).
     @Published private(set) var microphoneGranted = false
@@ -34,16 +43,19 @@ final class AppModel: ObservableObject {
     var onSettingsChanged: (() -> Void)?
     var onStartStop: (() -> Void)?
     var onCancel: (() -> Void)?
+    var onRetryFailedAudio: (() -> Void)?
+    var onDiscardFailedAudio: (() -> Void)?
     var requestDashboard: (() -> Void)?
     /// Called when a Settings shortcut recorder starts/stops capturing, so global shortcuts pause.
     var onShortcutRecording: ((Bool) -> Void)?
 
     private let settingsURL: URL
     private let historyStore: HistoryStore
+    let failedAudioStore: FailedAudioStore
 
     init(appSupportURL: URL) {
         settingsURL = appSupportURL.appendingPathComponent("settings.json")
-        historyStore = HistoryStore(fileURL: appSupportURL.appendingPathComponent("history.json"), limit: 500)
+        failedAudioStore = FailedAudioStore(appSupportURL: appSupportURL)
         var loaded: AppSettings
         if let data = try? Data(contentsOf: settingsURL),
            let decoded = try? JSONDecoder().decode(AppSettings.self, from: data) {
@@ -55,8 +67,6 @@ final class AppModel: ObservableObject {
             loaded.shortcutMode = .smart
             UserDefaults.standard.set(true, forKey: "didAdoptSmartShortcut")
         }
-        // One-time move to the Wispr-style default: hold Fn to talk, double-tap to lock.
-        // Hold-to-talk still works exactly like the old push-to-talk mode.
         let migrateShortcut = !UserDefaults.standard.bool(forKey: "didAdoptFnHoldShortcut")
         if migrateShortcut {
             loaded.shortcutMode = .smart
@@ -64,11 +74,20 @@ final class AppModel: ObservableObject {
             loaded.shortcuts = .defaults
             UserDefaults.standard.set(true, forKey: "didAdoptFnHoldShortcut")
         }
+        historyStore = HistoryStore(
+            fileURL: appSupportURL.appendingPathComponent("history.json"),
+            limit: loaded.historyLimit
+        )
         settings = loaded
+        hasFailedAudio = failedAudioStore.hasAudio
         if migrateShortcut { saveSettings() }
         refreshKeys()
         refreshPermissions()
-        Task { await reloadHistory() }
+        let initialLimit = loaded.historyLimit
+        Task {
+            try? await historyStore.setLimit(initialLimit)
+            await reloadHistory()
+        }
     }
 
     // MARK: Settings
@@ -82,6 +101,24 @@ final class AppModel: ObservableObject {
         } catch {
             stateText = "Could not save settings: \(error.localizedDescription)"
         }
+    }
+
+    // MARK: Recoverable failed audio
+
+    @discardableResult
+    func saveFailedAudio(_ wav: Data) -> Bool {
+        let ok = failedAudioStore.save(wav: wav)
+        hasFailedAudio = failedAudioStore.hasAudio
+        return ok
+    }
+
+    func loadFailedAudio() -> Data? {
+        failedAudioStore.load()
+    }
+
+    func clearFailedAudio() {
+        failedAudioStore.clear()
+        if hasFailedAudio { hasFailedAudio = false }
     }
 
     // MARK: Permissions
@@ -157,7 +194,6 @@ final class AppModel: ObservableObject {
             let llm = settings.cleanupModel(for: provider)
             func mark(_ id: String) -> String { models.contains(id) ? "\(id) ✓" : "\(id) ✗ not listed" }
             var message = "Connected · \(mark(stt)) · \(mark(llm))"
-            // Quick end-to-end check of the cleanup model.
             do {
                 let reply = try await client.chat(model: llm, messages: [
                     ChatMessage(role: "system", content: "Reply with exactly: ok"),
@@ -188,7 +224,30 @@ final class AppModel: ObservableObject {
 
     func clearHistory() async {
         try? await historyStore.clear()
+        UserDefaults.standard.removeObject(forKey: HistoryStore.lastTranscriptKey)
         history = []
+    }
+
+    /// Learns dictionary entries ONLY from an explicit History save and ONLY from `entry.rawText`.
+    @discardableResult
+    func trainCorrection(for entry: TranscriptEntry, corrected: String) async -> Int {
+        guard let outcome = CorrectionLearner.train(entry: entry, corrected: corrected, into: settings.dictionary) else {
+            return 0
+        }
+        if !outcome.learned.isEmpty {
+            settings.dictionary = outcome.dictionary
+        }
+        var items = history
+        if let index = items.firstIndex(where: { $0.id == entry.id }) {
+            items[index] = outcome.updatedEntry
+            try? await historyStore.replace(with: items)
+            history = items
+        }
+        let count = outcome.learned.count
+        stateText = count == 0
+            ? "Saved transcript edit (no raw wording change to learn)"
+            : "Learned \(count) correction\(count == 1 ? "" : "s") from raw speech."
+        return count
     }
 
     func deleteHistoryEntry(_ entry: TranscriptEntry) async {
@@ -223,6 +282,7 @@ final class AppModel: ObservableObject {
 
     func resetAllData() async {
         await clearHistory()
+        clearFailedAudio()
         try? FileManager.default.removeItem(at: settingsURL)
         settings = AppSettings()
         saveSettings()

@@ -72,10 +72,12 @@ final class HotkeyStateMachineTests: XCTestCase {
     }
 }
 
-final class ClipboardTransactionTests: XCTestCase {
+final class ClipboardAndInsertionTests: XCTestCase {
     final class MockPasteboard: PasteboardAccess {
         var changeCount = 0
+        var transient = false
         var items: [PasteboardItemSnapshot] = []
+        func setTransient(_ transient: Bool) { self.transient = transient }
         func snapshotItems() -> [PasteboardItemSnapshot] { items }
         func restoreItems(_ items: [PasteboardItemSnapshot]) -> Int { self.items = items; changeCount += 1; return changeCount }
         func writeText(_ text: String) -> Int { items = [.init(representations: ["public.utf8-plain-text": Data(text.utf8)])]; changeCount += 1; return changeCount }
@@ -111,6 +113,348 @@ final class ClipboardTransactionTests: XCTestCase {
         XCTAssertTrue(tx.finish())
         XCTAssertTrue(pb.items.isEmpty)
         XCTAssertFalse(ClipboardTransaction.shouldRestore(ourChangeCount: nil, currentChangeCount: 0))
+    }
+
+    // MARK: - Items 1 & 2: Honest outcome, AX preserves clipboard, finish() never writes transcript back
+
+    func testAccessibilityInsertSuccessDoesNotTouchClipboard() async {
+        let pb = MockPasteboard()
+        _ = pb.writeText("user's original clipboard")
+        let initialChangeCount = pb.changeCount
+        var pastePosted = false
+
+        let outcome = await InsertionCoordinator.insert(
+            "dictated text",
+            autoPaste: true,
+            restoreClipboard: true,
+            restoreDelay: 0.8,
+            pasteboard: pb,
+            canUseAccessibility: { true },
+            canPostEvents: { true },
+            prepareTargetApp: { true },
+            isSecureField: { false },
+            tryAccessibilityInsert: { _ in .inserted },
+            postPasteShortcut: { pastePosted = true; return true },
+            scheduleRestore: { _, _ in XCTFail("No restore timer needed for AX insert") }
+        )
+
+        XCTAssertEqual(outcome, .pasted)
+        XCTAssertFalse(pastePosted)
+        XCTAssertEqual(pb.changeCount, initialChangeCount)
+        XCTAssertEqual(pb.readText(), "user's original clipboard")
+    }
+
+    func testPasteFallbackRestoresClipboardWithoutRewritingTranscriptAndRespectsNewerUserCopy() async {
+        let pb = MockPasteboard()
+        _ = pb.writeText("before dictation")
+        var restoreCallback: (() -> Void)?
+
+        let outcome = await InsertionCoordinator.insert(
+            "dictated text",
+            autoPaste: true,
+            restoreClipboard: true,
+            restoreDelay: 0.8,
+            pasteboard: pb,
+            canUseAccessibility: { true },
+            canPostEvents: { true },
+            prepareTargetApp: { true },
+            isSecureField: { false },
+            tryAccessibilityInsert: { _ in .unsupported },
+            postPasteShortcut: { true },
+            scheduleRestore: { _, block in restoreCallback = block }
+        )
+
+        XCTAssertEqual(outcome, .pasted)
+        XCTAssertEqual(pb.readText(), "dictated text")
+        restoreCallback?()
+        // Previous clipboard restored; transcript is NOT written back afterwards.
+        XCTAssertEqual(pb.readText(), "before dictation")
+
+        // Now verify user copying during the restore wait wins.
+        var secondRestore: (() -> Void)?
+        let secondOutcome = await InsertionCoordinator.insert(
+            "second dictation",
+            autoPaste: true,
+            restoreClipboard: true,
+            restoreDelay: 0.8,
+            pasteboard: pb,
+            canUseAccessibility: { false },
+            canPostEvents: { true },
+            prepareTargetApp: { true },
+            isSecureField: { false },
+            tryAccessibilityInsert: { _ in .unsupported },
+            postPasteShortcut: { true },
+            scheduleRestore: { _, block in secondRestore = block }
+        )
+        XCTAssertEqual(secondOutcome, .pasted)
+        pb.userCopies("copied during wait")
+        secondRestore?()
+        XCTAssertEqual(pb.readText(), "copied during wait")
+    }
+
+    func testUnpostablePasteReportsCopiedOnlyNotPasted() async {
+        let pb = MockPasteboard()
+        _ = pb.writeText("prior")
+
+        // Case A: AX insert unsupported and canPostEvents is false.
+        let noPostPerm = await InsertionCoordinator.insert(
+            "hello",
+            autoPaste: true,
+            restoreClipboard: true,
+            restoreDelay: 0.8,
+            pasteboard: pb,
+            canUseAccessibility: { true },
+            canPostEvents: { false },
+            prepareTargetApp: { true },
+            isSecureField: { false },
+            tryAccessibilityInsert: { _ in .unsupported },
+            postPasteShortcut: { XCTFail("Cannot post"); return false },
+            scheduleRestore: { _, _ in }
+        )
+        if case .copiedOnly = noPostPerm {} else {
+            XCTFail("Expected .copiedOnly, got \(noPostPerm)")
+        }
+        XCTAssertEqual(pb.readText(), "hello")
+
+        // Case B: CGEvent posting itself fails.
+        let postFailed = await InsertionCoordinator.insert(
+            "world",
+            autoPaste: true,
+            restoreClipboard: true,
+            restoreDelay: 0.8,
+            pasteboard: pb,
+            canUseAccessibility: { false },
+            canPostEvents: { true },
+            prepareTargetApp: { true },
+            isSecureField: { false },
+            tryAccessibilityInsert: { _ in .unsupported },
+            postPasteShortcut: { false },
+            scheduleRestore: { _, _ in XCTFail("Should not schedule restore when paste failed") }
+        )
+        if case .copiedOnly = postFailed {} else {
+            XCTFail("Expected .copiedOnly, got \(postFailed)")
+        }
+        XCTAssertEqual(pb.readText(), "world")
+    }
+
+    // MARK: - Item 3: Refuse secure fields for Command-C, Accessibility insert, and Command-V
+
+    func testSecureFieldRefusesInsertionAndCommandCopy() async {
+        let pb = MockPasteboard()
+        var axCalled = false
+        var pastePosted = false
+
+        let outcome = await InsertionCoordinator.insert(
+            "top secret",
+            autoPaste: true,
+            restoreClipboard: true,
+            restoreDelay: 0.8,
+            pasteboard: pb,
+            canUseAccessibility: { true },
+            canPostEvents: { true },
+            prepareTargetApp: { true },
+            isSecureField: { true },
+            tryAccessibilityInsert: { _ in axCalled = true; return .inserted },
+            postPasteShortcut: { pastePosted = true; return true },
+            scheduleRestore: { _, _ in }
+        )
+        if case .copiedOnly(let reason) = outcome {
+            XCTAssertTrue(reason.localizedCaseInsensitiveContains("secure") || reason.localizedCaseInsensitiveContains("password"))
+        } else {
+            XCTFail("Expected secure field refusal (.copiedOnly), got \(outcome)")
+        }
+        XCTAssertFalse(axCalled)
+        XCTAssertFalse(pastePosted)
+        XCTAssertEqual(pb.readText(), "top secret")
+
+        // Command-C selection read must also refuse secure fields without posting ⌘C.
+        var copyPosted = false
+        let copied = await InsertionCoordinator.copySelection(
+            pasteboard: pb,
+            canPostEvents: { true },
+            isSecureField: { true },
+            postCopyShortcut: { copyPosted = true; return true },
+            pollStep: {}
+        )
+        XCTAssertNil(copied)
+        XCTAssertFalse(copyPosted)
+    }
+
+    // MARK: - Item 4: Cancelled dictation generation must not insert
+
+    func testCancelledGenerationNeverInsertsOrModifiesClipboard() async {
+        var tracker = DictationGenerationTracker()
+        let gen1 = tracker.begin()
+        XCTAssertTrue(tracker.isActive(gen1))
+
+        let pb = MockPasteboard()
+        _ = pb.writeText("keep me")
+        let initialCount = pb.changeCount
+        var attemptedInsert = false
+
+        let outcome = await InsertionCoordinator.insert(
+            "should never appear",
+            autoPaste: true,
+            restoreClipboard: true,
+            restoreDelay: 0.8,
+            pasteboard: pb,
+            isCancelled: { !tracker.isActive(gen1) },
+            canUseAccessibility: { true },
+            canPostEvents: { true },
+            prepareTargetApp: {
+                // User presses Esc while target app is activating.
+                tracker.cancelCurrent()
+                return true
+            },
+            isSecureField: { false },
+            tryAccessibilityInsert: { _ in attemptedInsert = true; return .inserted },
+            postPasteShortcut: { attemptedInsert = true; return true },
+            scheduleRestore: { _, _ in }
+        )
+
+        XCTAssertEqual(outcome, .cancelled)
+        XCTAssertFalse(attemptedInsert)
+        XCTAssertEqual(pb.changeCount, initialCount)
+        XCTAssertEqual(pb.readText(), "keep me")
+
+        // Starting a newer generation also invalidates an older generation ID.
+        let gen2 = tracker.begin()
+        let gen3 = tracker.begin()
+        XCTAssertFalse(tracker.isActive(gen2))
+        XCTAssertTrue(tracker.isActive(gen3))
+    }
+}
+
+final class AudioAndStorageTests: XCTestCase {
+    // MARK: - Item 5: 20-minute cap stops cleanly and suppresses post-cap waveform
+
+    func testTwentyMinuteDefaultCapAndSampleAccumulatorClamping() {
+        XCTAssertEqual(SampleAccumulator.defaultMaxDuration, 20 * 60)
+
+        var acc = SampleAccumulator(sampleRate: 10, maxDuration: 1.0) // maxSamples = 10
+        XCTAssertEqual(acc.maxSamples, 10)
+
+        let loud = AudioLevelReading(peak: 0.5, normalizedLevel: 0.7)
+        XCTAssertTrue(acc.recordReading(loud))
+        XCTAssertFalse(acc.append([100, 200, 300, 400, 500, 600]))
+        XCTAssertEqual(acc.samples.count, 6)
+        XCTAssertFalse(acc.didReachCap)
+
+        // Crossing the cap clamps to 10 samples and signals cap reached exactly once.
+        XCTAssertTrue(acc.append([700, 800, 900, 1000, 1100, 1200]))
+        XCTAssertEqual(acc.samples, [100, 200, 300, 400, 500, 600, 700, 800, 900, 1000])
+        XCTAssertTrue(acc.didReachCap)
+
+        // Further samples and waveform readings are suppressed once capped.
+        XCTAssertFalse(acc.recordReading(loud))
+        XCTAssertFalse(acc.append([1300, 1400]))
+        XCTAssertEqual(acc.samples.count, 10)
+    }
+
+    // MARK: - Item 6: Single WAV failed-audio store lifecycle
+
+    func testFailedAudioStoreKeepsSingleWAVAndDeletesCleanly() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("openflow-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = FailedAudioStore(appSupportURL: tempDir)
+        XCTAssertFalse(store.hasAudio)
+
+        // Empty / header-only WAV is rejected.
+        let emptyWAV = WAVEncoder.encode(samples: [], sampleRate: 16_000)
+        XCTAssertFalse(store.save(wav: emptyWAV))
+        XCTAssertFalse(store.hasAudio)
+
+        // First failed take is persisted.
+        let firstWAV = WAVEncoder.encode(samples: [1000, -1000, 2000], sampleRate: 16_000)
+        XCTAssertTrue(store.save(wav: firstWAV))
+        XCTAssertTrue(store.hasAudio)
+        XCTAssertEqual(store.load(), firstWAV)
+
+        // Newer failed take overwrites the single file (no multi-WAV accumulation).
+        let secondWAV = WAVEncoder.encode(samples: [4000, -4000, 8000, -8000], sampleRate: 16_000)
+        XCTAssertTrue(store.save(wav: secondWAV))
+        let files = try FileManager.default.contentsOfDirectory(atPath: tempDir.path)
+        XCTAssertEqual(files.count, 1)
+        XCTAssertEqual(store.load(), secondWAV)
+
+        // Cleared after success, cancel, or newer take.
+        store.clear()
+        XCTAssertFalse(store.hasAudio)
+        XCTAssertNil(store.load())
+    }
+
+    // MARK: - Item 7: Non-float PCM peak & level meter
+
+    func testInt16AndInt32LevelMeterHandlesNonFloatBuffersAndExtremes() {
+        let int16Samples: [Int16] = [0, 8_192, -8_192, Int16.min, Int16.max]
+        let r16 = int16Samples.withUnsafeBufferPointer { AudioLevelMeter.measureInt16($0) }
+        XCTAssertNotNil(r16)
+        XCTAssertEqual(r16!.peak, 1.0, accuracy: 0.001)
+        XCTAssertGreaterThan(r16!.normalizedLevel, 0.5)
+
+        // Moderate speech level in Int16 is well above silencePeak (0.012).
+        let speech16 = Array(repeating: Int16(2_000), count: 256)
+        let speechReading16 = speech16.withUnsafeBufferPointer { AudioLevelMeter.measureInt16($0) }
+        XCTAssertGreaterThan(speechReading16?.peak ?? 0, 0.05)
+        XCTAssertGreaterThan(speechReading16?.normalizedLevel ?? 0, 0.1)
+
+        // Int32 buffer (including Int32.min without overflow).
+        let int32Samples: [Int32] = [0, 200_000_000, -200_000_000, Int32.min]
+        let r32 = int32Samples.withUnsafeBufferPointer { AudioLevelMeter.measureInt32($0) }
+        XCTAssertNotNil(r32)
+        XCTAssertEqual(r32!.peak, 1.0, accuracy: 0.001)
+        XCTAssertGreaterThan(r32!.normalizedLevel, 0.4)
+    }
+
+    // MARK: - Item 8: Persist historyLimit to disk & clear lastTranscript on clearHistory
+
+    func testHistoryStorePersistsLimitToFileAndClearsLastTranscript() async throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("openflow-hist-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let historyURL = tempDir.appendingPathComponent("history.json")
+        let suiteName = "dev.openflow.tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = HistoryStore(fileURL: historyURL, limit: 5, defaults: defaults)
+        for i in 1...5 {
+            try await store.append(TranscriptEntry(rawText: "raw \(i)", cleanedText: "clean \(i)"))
+        }
+        defaults.set("clean 5", forKey: HistoryStore.lastTranscriptKey)
+
+        // Lowering historyLimit truncates the persisted file on disk, not just in memory.
+        try await store.setLimit(2)
+        let verifier = HistoryStore(fileURL: historyURL, limit: 500, defaults: defaults)
+        let onDisk = await verifier.load()
+        XCTAssertEqual(onDisk.map(\.cleanedText), ["clean 5", "clean 4"])
+
+        // Clearing history also clears UserDefaults lastTranscript.
+        try await store.clear()
+        XCTAssertNil(defaults.string(forKey: HistoryStore.lastTranscriptKey))
+        let afterClear = await verifier.load()
+        XCTAssertTrue(afterClear.isEmpty)
+    }
+
+    // MARK: - Items 9 & 10: Elapsed timer formatting & unified DictationPhase
+
+    func testElapsedFormatterAndUnifiedPhase() {
+        XCTAssertEqual(ElapsedTimeFormatter.format(0), "0:00")
+        XCTAssertEqual(ElapsedTimeFormatter.format(9.8), "0:09")
+        XCTAssertEqual(ElapsedTimeFormatter.format(65), "1:05")
+        XCTAssertEqual(ElapsedTimeFormatter.format(1200), "20:00")
+
+        for stage in [ProcessingStage.transcribing, .refining, .inserting] {
+            let phase = DictationPhase.processing(stage)
+            XCTAssertTrue(phase.isProcessing)
+            XCTAssertTrue(phase.isBusy)
+            XCTAssertFalse(phase.isListening)
+            XCTAssertNotEqual(phase.homeHeadline, "OpenFlow is ready")
+            XCTAssertEqual(phase.homeHeadline, stage.label)
+            XCTAssertEqual(phase.statusBarSymbol, "ellipsis.circle")
+        }
+        XCTAssertEqual(DictationPhase.idle.homeHeadline, "OpenFlow is ready")
+        XCTAssertEqual(DictationPhase.listening(.hold).homeHeadline, "Listening…")
     }
 }
 
@@ -167,5 +511,6 @@ final class ProviderClientTests: XCTestCase {
         let rate = wav[24..<28].enumerated().reduce(0) { $0 | (Int($1.element) << (8 * $1.offset)) }
         XCTAssertEqual(rate, 16_000)
         XCTAssertEqual(WAVEncoder.duration(sampleCount: 32_000, sampleRate: 16_000), 2)
+        XCTAssertEqual(WAVEncoder.duration(wavData: wav), 4.0 / 16_000.0, accuracy: 0.000_01)
     }
 }

@@ -8,14 +8,27 @@ struct HomeView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 18) {
-                Image(systemName: model.isRecording ? "waveform.circle.fill" : "waveform.circle")
+                Image(systemName: model.phase.homeSymbol)
                     .font(.system(size: 60))
-                    .foregroundStyle(model.isRecording ? Color.red : Color.accentColor)
-                    .accessibilityLabel(model.isRecording ? "Recording" : "Ready")
-                Text(model.isRecording ? "Listening…" : "OpenFlow is ready").font(.largeTitle.bold())
+                    .foregroundStyle(symbolColor)
+                    .accessibilityLabel(model.phase.homeAccessibilityLabel)
+                Text(model.phase.homeHeadline).font(.largeTitle.bold())
                 Text(model.stateText).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                Button(model.isRecording ? "Stop Dictation" : "Start Dictation") { model.onStartStop?() }
-                    .buttonStyle(.borderedProminent).controlSize(.large)
+                HStack(spacing: 12) {
+                    Button(model.phase.primaryActionTitle) { model.onStartStop?() }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                        .disabled(model.phase.isProcessing)
+                    if model.phase.isBusy {
+                        Button("Cancel", role: .cancel) { model.onCancel?() }
+                            .buttonStyle(.bordered)
+                            .controlSize(.large)
+                    }
+                }
+
+                if model.hasFailedAudio && model.phase == .idle {
+                    retryBanner
+                }
 
                 howTo
                 Label(model.engineSummary, systemImage: model.effectiveProvider == .appleOnDevice ? "lock.laptopcomputer" : "cloud")
@@ -29,6 +42,36 @@ struct HomeView: View {
             .padding(24)
             .frame(maxWidth: .infinity)
         }
+    }
+
+    private var symbolColor: Color {
+        switch model.phase {
+        case .idle: .accentColor
+        case .listening: .red
+        case .processing: .blue
+        }
+    }
+
+    private var retryBanner: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "arrow.clockwise.circle.fill")
+                .font(.title2)
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Last recording could not be transcribed")
+                    .font(.headline)
+                Text("Audio was saved locally in Application Support so your words were not lost.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Retry") { model.onRetryFailedAudio?() }
+                .buttonStyle(.borderedProminent)
+            Button("Discard", role: .destructive) { model.onDiscardFailedAudio?() }
+                .buttonStyle(.bordered)
+        }
+        .padding(14)
+        .frame(maxWidth: 640, alignment: .leading)
+        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
     }
 
     private var howTo: some View {

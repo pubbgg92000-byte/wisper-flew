@@ -20,6 +20,14 @@ enum AppleSpeechTranscriber {
         var task: SFSpeechRecognitionTask?
         var finished = false
         let lock = NSLock()
+
+        func cancel() {
+            lock.lock()
+            let current = task
+            task = nil
+            lock.unlock()
+            current?.cancel()
+        }
     }
 
     static var isAuthorized: Bool { SFSpeechRecognizer.authorizationStatus() == .authorized }
@@ -42,21 +50,33 @@ enum AppleSpeechTranscriber {
         request.addsPunctuation = true
 
         let box = TaskBox()
-        let text: String = try await withCheckedThrowingContinuation { continuation in
-            box.task = recognizer.recognitionTask(with: request) { result, error in
+        let text: String = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
                 box.lock.lock()
-                defer { box.lock.unlock() }
-                guard !box.finished else { return }
-                if let result, result.isFinal {
+                if Task.isCancelled {
                     box.finished = true
-                    box.task = nil
-                    continuation.resume(returning: result.bestTranscription.formattedString)
-                } else if let error {
-                    box.finished = true
-                    box.task = nil
-                    continuation.resume(throwing: error)
+                    box.lock.unlock()
+                    continuation.resume(throwing: CancellationError())
+                    return
                 }
+                box.task = recognizer.recognitionTask(with: request) { result, error in
+                    box.lock.lock()
+                    defer { box.lock.unlock() }
+                    guard !box.finished else { return }
+                    if let result, result.isFinal {
+                        box.finished = true
+                        box.task = nil
+                        continuation.resume(returning: result.bestTranscription.formattedString)
+                    } else if let error {
+                        box.finished = true
+                        box.task = nil
+                        continuation.resume(throwing: error)
+                    }
+                }
+                box.lock.unlock()
             }
+        } onCancel: {
+            box.cancel()
         }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw AppleSpeechError.noSpeech }

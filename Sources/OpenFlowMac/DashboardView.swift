@@ -33,7 +33,9 @@ struct DashboardView: View {
             }
             List {
                 ForEach(filteredHistory) { entry in
-                    HistoryRow(entry: entry, copy: { model.copy($0) }, delete: { Task { await model.deleteHistoryEntry(entry) } })
+                    HistoryRow(entry: entry, copy: { model.copy($0) }, delete: { Task { await model.deleteHistoryEntry(entry) } }) { corrected in
+                        Task { await model.trainCorrection(for: entry, corrected: corrected) }
+                    }
                 }
             }
             .overlay {
@@ -55,7 +57,7 @@ struct DashboardView: View {
         HSplitView {
             VStack(alignment: .leading) {
                 HStack { Text("Dictionary").font(.title2.bold()); Spacer(); Button("Add") { model.addDictionaryEntry() } }
-                Text("Names, jargon and spellings. Sent to the speech model as a vocabulary hint and to the cleanup model as preferred spellings; the spoken form is replaced locally too.")
+                Text("Names, jargon and spellings. A correction you save via Train in History is learned from the raw transcript and added here.")
                     .font(.caption).foregroundStyle(.secondary)
                 List {
                     ForEach($model.settings.dictionary) { $entry in
@@ -153,7 +155,10 @@ private struct HistoryRow: View {
     let entry: TranscriptEntry
     let copy: (String) -> Void
     let delete: () -> Void
+    let train: (String) -> Void
     @State private var showRaw = false
+    @State private var training = false
+    @State private var draft = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -162,12 +167,28 @@ private struct HistoryRow: View {
                 Text("Raw: \(entry.rawText)")
                     .font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
             }
+            if training {
+                TextField("Correct wording", text: $draft, axis: .vertical)
+                    .textFieldStyle(.roundedBorder)
+                HStack {
+                    Button("Save correction") {
+                        train(draft)
+                        training = false
+                    }
+                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button("Cancel") { training = false }
+                }
+            }
             HStack(spacing: 10) {
                 Text(entry.createdAt.formatted(date: .abbreviated, time: .shortened))
                 if let app = entry.appName { Text("· \(app)") }
                 if entry.mode == "command" { Text("· command") }
                 if let engine = entry.engine { Text("· \(engine)").lineLimit(1) }
                 Spacer()
+                Button("Train") {
+                    draft = entry.cleanedText
+                    training = true
+                }
                 if entry.rawText != entry.cleanedText {
                     Button(showRaw ? "Hide raw" : "Show raw") { showRaw.toggle() }
                     Button("Copy raw") { copy(entry.rawText) }

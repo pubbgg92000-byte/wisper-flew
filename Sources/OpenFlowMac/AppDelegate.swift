@@ -3,6 +3,7 @@ import SwiftUI
 import AVFoundation
 import Speech
 import OpenFlowCore
+import Combine
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -13,6 +14,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let hotkeys = HotkeyMonitor()
     private var permissionTimer: Timer?
     private var lastSettings: AppSettings?
+    private var cancellables: Set<AnyCancellable> = []
 
     static var appSupportURL: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("OpenFlow", isDirectory: true)
@@ -23,11 +25,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         configureMenu()
         model.onStartStop = { [weak self] in self?.controller.toggleFromUI() }
         model.onCancel = { [weak self] in self?.controller.cancelFromUI() }
+        model.onRetryFailedAudio = { [weak self] in self?.controller.retryFailedAudio() }
+        model.onDiscardFailedAudio = { [weak self] in self?.controller.discardFailedAudio() }
         model.requestDashboard = { [weak self] in self?.showDashboard() }
         model.onShortcutRecording = { [weak self] recording in self?.hotkeys.isPaused = recording }
         model.onSettingsChanged = { [weak self] in self?.settingsChanged() }
         lastSettings = model.settings
         controller.onPhaseChange = { [weak self] _ in self?.refreshMenu() }
+        model.$hasFailedAudio
+            .sink { [weak self] _ in DispatchQueue.main.async { self?.refreshMenu() } }
+            .store(in: &cancellables)
         syncLaunchAtLogin()
         startHotkeys()
         requestPermissionsIfNeeded()
@@ -85,6 +92,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(withTitle: "Open OpenFlow…", action: #selector(showDashboard), keyEquivalent: "o")
         menu.addItem(withTitle: "Start Dictation", action: #selector(toggleFromMenu), keyEquivalent: "")
         menu.addItem(withTitle: "Cancel Dictation", action: #selector(cancelFromMenu), keyEquivalent: "")
+        menu.addItem(withTitle: "Retry Failed Dictation", action: #selector(retryFromMenu), keyEquivalent: "")
         menu.addItem(withTitle: "Paste Last Transcript", action: #selector(pasteLast), keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit OpenFlow", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -94,17 +102,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func refreshMenu() {
-        let phase = controller.phase
-        statusItem.menu?.item(at: 1)?.title = phase == .recording ? "Stop Dictation" : "Start Dictation"
-        statusItem.menu?.item(at: 1)?.isEnabled = phase != .processing
-        statusItem.menu?.item(at: 2)?.isEnabled = phase != .idle
-        let symbol: String
-        switch phase {
-        case .idle: symbol = "waveform"
-        case .recording: symbol = "waveform.circle.fill"
-        case .processing: symbol = "ellipsis.circle"
-        }
-        statusItem.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "OpenFlow")
+        let phase = model.phase
+        statusItem.menu?.item(at: 1)?.title = phase.primaryActionTitle
+        statusItem.menu?.item(at: 1)?.isEnabled = !phase.isProcessing
+        statusItem.menu?.item(at: 2)?.isEnabled = phase.isBusy
+        let retryItem = statusItem.menu?.item(at: 3)
+        retryItem?.isHidden = !model.hasFailedAudio
+        retryItem?.isEnabled = model.hasFailedAudio && phase == .idle
+        let hasLast = !(UserDefaults.standard.string(forKey: HistoryStore.lastTranscriptKey) ?? "").isEmpty
+        statusItem.menu?.item(at: 4)?.isEnabled = hasLast && !phase.isProcessing
+        statusItem.button?.image = NSImage(
+            systemSymbolName: phase.statusBarSymbol,
+            accessibilityDescription: "OpenFlow \(phase.homeAccessibilityLabel)"
+        )
     }
 
     @objc func showDashboard() {
@@ -125,10 +135,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func toggleFromMenu() { controller.toggleFromUI() }
     @objc private func cancelFromMenu() { controller.cancelFromUI() }
+    @objc private func retryFromMenu() { controller.retryFailedAudio() }
 
     @objc private func pasteLast() {
-        guard let value = UserDefaults.standard.string(forKey: "lastTranscript"), !value.isEmpty else { return }
-        _ = TextInserter().insert(value, autoPaste: true, restoreClipboard: model.settings.restoreClipboard)
+        Task { @MainActor [weak self] in
+            await self?.controller.pasteLastTranscript()
+            self?.refreshMenu()
+        }
     }
 
     // MARK: Login item & permissions
@@ -156,7 +169,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if SystemPermission.microphoneUndetermined {
             SystemPermission.requestMicrophone { _ in Task { @MainActor in self.model.refreshPermissions() } }
         }
-        // Speech is only needed for the on-device fallback; ask only when it will be used.
         if SFSpeechRecognizer.authorizationStatus() == .notDetermined, model.effectiveProvider == .appleOnDevice || model.settings.appleSpeechFallback {
             SystemPermission.requestSpeech { Task { @MainActor in self.model.refreshPermissions() } }
         }

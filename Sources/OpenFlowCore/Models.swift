@@ -264,38 +264,155 @@ public struct AppSettings: Codable, Sendable, Equatable {
     }
 }
 
-public actor HistoryStore {
-    private let fileURL: URL
-    private let limit: Int
+public enum ListeningMode: String, Codable, Sendable, Equatable {
+    case hold
+    case handsFree
+    case command
+}
 
-    public init(fileURL: URL, limit: Int = 100) {
+public enum ProcessingStage: String, Codable, Sendable, Equatable {
+    case transcribing
+    case refining
+    case inserting
+
+    public var label: String {
+        switch self {
+        case .transcribing: "Transcribing…"
+        case .refining: "Refining…"
+        case .inserting: "Inserting…"
+        }
+    }
+}
+
+/// Shared lifecycle state across DictationController, Home, Menu Bar, and Overlay.
+public enum DictationPhase: Sendable, Equatable {
+    case idle
+    case listening(ListeningMode)
+    case processing(ProcessingStage)
+
+    public var isListening: Bool {
+        if case .listening = self { return true }
+        return false
+    }
+
+    public var isProcessing: Bool {
+        if case .processing = self { return true }
+        return false
+    }
+
+    public var isBusy: Bool { self != .idle }
+
+    public var homeHeadline: String {
+        switch self {
+        case .idle: "OpenFlow is ready"
+        case .listening(.hold): "Listening…"
+        case .listening(.handsFree): "Listening (Hands-free)…"
+        case .listening(.command): "Listening (Command)…"
+        case .processing(let stage): stage.label
+        }
+    }
+
+    public var homeAccessibilityLabel: String {
+        switch self {
+        case .idle: "Ready"
+        case .listening: "Listening"
+        case .processing(let stage): stage.label
+        }
+    }
+
+    public var homeSymbol: String {
+        switch self {
+        case .idle: "waveform.circle"
+        case .listening: "waveform.circle.fill"
+        case .processing: "ellipsis.circle"
+        }
+    }
+
+    public var statusBarSymbol: String {
+        switch self {
+        case .idle: "waveform"
+        case .listening: "waveform.circle.fill"
+        case .processing: "ellipsis.circle"
+        }
+    }
+
+    public var primaryActionTitle: String {
+        switch self {
+        case .idle: "Start Dictation"
+        case .listening: "Stop Dictation"
+        case .processing(let stage): stage.label
+        }
+    }
+}
+
+public actor HistoryStore {
+    public static let lastTranscriptKey = "lastTranscript"
+
+    private let fileURL: URL
+    private(set) public var limit: Int
+    private nonisolated(unsafe) let defaults: UserDefaults
+
+    public init(fileURL: URL, limit: Int = 100, defaults: UserDefaults = .standard) {
         self.fileURL = fileURL
-        self.limit = limit
+        self.limit = max(0, limit)
+        self.defaults = defaults
     }
 
     public func load() -> [TranscriptEntry] {
-        guard let data = try? Data(contentsOf: fileURL) else { return [] }
-        return (try? JSONDecoder().decode([TranscriptEntry].self, from: data)) ?? []
+        guard limit > 0, let data = try? Data(contentsOf: fileURL) else { return [] }
+        let decoded = (try? JSONDecoder().decode([TranscriptEntry].self, from: data)) ?? []
+        return Array(decoded.prefix(limit))
+    }
+
+    public func setLimit(_ newLimit: Int) throws {
+        limit = max(0, newLimit)
+        guard limit > 0 else {
+            if FileManager.default.fileExists(atPath: fileURL.path) {
+                try FileManager.default.removeItem(at: fileURL)
+            }
+            return
+        }
+        guard let data = try? Data(contentsOf: fileURL),
+              let existing = try? JSONDecoder().decode([TranscriptEntry].self, from: data) else { return }
+        let trimmed = Array(existing.prefix(limit))
+        if trimmed.count != existing.count {
+            try writeEntries(trimmed)
+        }
     }
 
     public func append(_ entry: TranscriptEntry) throws {
+        guard limit > 0 else {
+            if FileManager.default.fileExists(atPath: fileURL.path) {
+                try FileManager.default.removeItem(at: fileURL)
+            }
+            return
+        }
         var entries = load()
         entries.insert(entry, at: 0)
         entries = Array(entries.prefix(limit))
-        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let data = try JSONEncoder().encode(entries)
-        try data.write(to: fileURL, options: .atomic)
+        try writeEntries(entries)
     }
 
     public func clear() throws {
+        defaults.removeObject(forKey: Self.lastTranscriptKey)
         if FileManager.default.fileExists(atPath: fileURL.path) {
             try FileManager.default.removeItem(at: fileURL)
         }
     }
 
     public func replace(with entries: [TranscriptEntry]) throws {
+        guard limit > 0 else {
+            if FileManager.default.fileExists(atPath: fileURL.path) {
+                try FileManager.default.removeItem(at: fileURL)
+            }
+            return
+        }
+        try writeEntries(Array(entries.prefix(limit)))
+    }
+
+    private func writeEntries(_ entries: [TranscriptEntry]) throws {
         try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let data = try JSONEncoder().encode(Array(entries.prefix(limit)))
+        let data = try JSONEncoder().encode(entries)
         try data.write(to: fileURL, options: .atomic)
     }
 }

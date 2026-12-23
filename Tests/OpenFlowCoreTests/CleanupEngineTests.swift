@@ -87,4 +87,107 @@ final class CleanupEngineTests: XCTestCase {
         let sent = await recorder.messages.first
         XCTAssertTrue(sent?[1].content.contains("<instruction>\nmake this more formal\n</instruction>") ?? false)
     }
+
+    // MARK: - Item 13: Fidelity fallback when model changes numbers, weekdays, or dictionary terms
+
+    func testFallsBackWhenModelChangesOrDropsNumbers() async {
+        let settings = AppSettings()
+
+        let changedNumber = await CleanupEngine.cleanup(
+            raw: "meet me at 3 pm",
+            settings: settings,
+            context: nil,
+            chat: { _ in "Meet me at 4 PM." }
+        )
+        XCTAssertFalse(changedNumber.usedAI)
+        XCTAssertEqual(changedNumber.text, "Meet me at 3 pm")
+
+        let droppedNumber = await CleanupEngine.cleanup(
+            raw: "please send 25 copies",
+            settings: settings,
+            context: nil,
+            chat: { _ in "Please send copies." }
+        )
+        XCTAssertFalse(droppedNumber.usedAI)
+        XCTAssertEqual(droppedNumber.text, "Please send 25 copies")
+
+        // Legitimate spoken-to-digit formatting is preserved.
+        let validSpokenNumber = await CleanupEngine.cleanup(
+            raw: "send twenty five dollars at 3 pm",
+            settings: settings,
+            context: nil,
+            chat: { _ in "Send $25.00 at 3:00 PM." }
+        )
+        XCTAssertTrue(validSpokenNumber.usedAI)
+        XCTAssertEqual(validSpokenNumber.text, "Send $25.00 at 3:00 PM.")
+    }
+
+    func testFallsBackWhenModelChangesOrInventsWeekdays() async {
+        let settings = AppSettings()
+
+        let changedDay = await CleanupEngine.cleanup(
+            raw: "let's sync on Tuesday",
+            settings: settings,
+            context: nil,
+            chat: { _ in "Let's sync on Wednesday." }
+        )
+        XCTAssertFalse(changedDay.usedAI)
+        XCTAssertEqual(changedDay.text, "Let's sync on Tuesday")
+
+        let inventedDay = await CleanupEngine.cleanup(
+            raw: "let's sync tomorrow",
+            settings: settings,
+            context: nil,
+            chat: { _ in "Let's sync on Monday." }
+        )
+        XCTAssertFalse(inventedDay.usedAI)
+        XCTAssertEqual(inventedDay.text, "Let's sync tomorrow")
+
+        // Self-corrected weekday in raw allows keeping the corrected weekday, but not inventing a third one.
+        let validSelfCorrection = await CleanupEngine.cleanup(
+            raw: "meet on Tuesday sorry Wednesday",
+            settings: settings,
+            context: nil,
+            chat: { _ in "Meet on Wednesday." }
+        )
+        XCTAssertTrue(validSelfCorrection.usedAI)
+        XCTAssertEqual(validSelfCorrection.text, "Meet on Wednesday.")
+
+        let invalidSelfCorrection = await CleanupEngine.cleanup(
+            raw: "meet on Tuesday sorry Wednesday",
+            settings: settings,
+            context: nil,
+            chat: { _ in "Meet on Thursday." }
+        )
+        XCTAssertFalse(invalidSelfCorrection.usedAI)
+        XCTAssertEqual(invalidSelfCorrection.text, "Meet on Wednesday")
+    }
+
+    func testFallsBackWhenModelHallucinatesOrAltersDictionaryTerms() async {
+        var settings = AppSettings()
+        settings.dictionary = [
+            DictionaryEntry(spoken: "open flow", replacement: "OpenFlow"),
+            DictionaryEntry(spoken: "kube", replacement: "Kubernetes")
+        ]
+
+        // Injecting "Kubernetes" when neither "kube" nor "Kubernetes" appeared in raw falls back.
+        let hallucinatedTerm = await CleanupEngine.cleanup(
+            raw: "deploy the container now",
+            settings: settings,
+            context: nil,
+            chat: { _ in "Deploy the Kubernetes container now." }
+        )
+        XCTAssertFalse(hallucinatedTerm.usedAI)
+        XCTAssertEqual(hallucinatedTerm.text, "Deploy the container now")
+
+        // Rewriting "open flow" into an unrelated brand drops the supported dictionary term -> falls back.
+        let alteredTerm = await CleanupEngine.cleanup(
+            raw: "we shipped open flow today",
+            settings: settings,
+            context: nil,
+            chat: { _ in "We shipped VoiceLink today." }
+        )
+        XCTAssertFalse(alteredTerm.usedAI)
+        XCTAssertEqual(alteredTerm.text, "We shipped OpenFlow today")
+    }
 }
