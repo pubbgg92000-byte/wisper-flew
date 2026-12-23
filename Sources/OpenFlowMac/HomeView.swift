@@ -8,15 +8,22 @@ struct HomeView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 18) {
-                Image(systemName: model.isRecording ? "waveform.circle.fill" : "waveform.circle")
+                // Same phase as the menu bar and the overlay: never "ready" while a take is being processed.
+                Image(systemName: model.phase.homeSymbol)
                     .font(.system(size: 60))
-                    .foregroundStyle(model.isRecording ? Color.red : Color.accentColor)
-                    .accessibilityLabel(model.isRecording ? "Recording" : "Ready")
-                Text(model.isRecording ? "Listening…" : "OpenFlow is ready").font(.largeTitle.bold())
+                    .foregroundStyle(model.phase.isListening ? Color.red : Color.accentColor)
+                    .accessibilityLabel(model.phase.title)
+                Text(model.phase.headline).font(.largeTitle.bold())
                 Text(model.stateText).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                Button(model.isRecording ? "Stop Dictation" : "Start Dictation") { model.onStartStop?() }
-                    .buttonStyle(.borderedProminent).controlSize(.large)
+                if model.phase.isProcessing {
+                    Button("Cancel") { model.onCancel?() }
+                        .buttonStyle(.bordered).controlSize(.large)
+                } else {
+                    Button(model.phase.isListening ? "Stop Dictation" : "Start Dictation") { model.onStartStop?() }
+                        .buttonStyle(.borderedProminent).controlSize(.large)
+                }
 
+                if let failed = model.failedAudio { failedAudioBanner(failed) }
                 howTo
                 Label(model.engineSummary, systemImage: model.effectiveProvider == .appleOnDevice ? "lock.laptopcomputer" : "cloud")
                     .font(.callout).foregroundStyle(.secondary)
@@ -29,6 +36,26 @@ struct HomeView: View {
             .padding(24)
             .frame(maxWidth: .infinity)
         }
+    }
+
+    /// Shown while one recording is kept after a failed transcription.
+    private func failedAudioBanner(_ failed: FailedAudioInfo) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("A recording could not be transcribed", systemImage: "arrow.clockwise.circle")
+                .font(.headline).foregroundStyle(.orange)
+            Text("\(ElapsedTime.string(failed.duration)) recorded \(failed.createdAt.formatted(date: .omitted, time: .shortened)). \(failed.reason)")
+                .font(.callout)
+            Text("The audio is kept only on this Mac. It is deleted when a retry works, when you discard it, or when you dictate again.")
+                .font(.footnote).foregroundStyle(.secondary)
+            HStack {
+                Button("Retry") { model.onRetryFailedAudio?() }
+                    .disabled(model.phase != .idle)
+                Button("Discard", role: .destructive) { model.onDiscardFailedAudio?() }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: 640, alignment: .leading)
+        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
     }
 
     private var howTo: some View {

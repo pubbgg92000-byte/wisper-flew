@@ -15,10 +15,16 @@ public struct LearnedCorrection: Equatable, Sendable {
 /// Full rewrites and capitalization-only edits are ignored, so only real wording fixes are learned.
 public enum CorrectionLearner {
     public static func corrections(heard: String, corrected: String) -> [LearnedCorrection] {
+        corrections(heard: heard, corrected: corrected, ignoringCase: false)
+    }
+
+    /// With `ignoringCase`, words that differ only in capitalization line up as equal. That is what a
+    /// raw transcript needs, because it is usually lowercase while the corrected text is not.
+    static func corrections(heard: String, corrected: String, ignoringCase: Bool) -> [LearnedCorrection] {
         let heardWords = words(heard)
         let correctedWords = words(corrected)
         guard !heardWords.isEmpty, !correctedWords.isEmpty else { return [] }
-        let script = align(heardWords, correctedWords)
+        let script = align(heardWords, correctedWords, ignoringCase: ignoringCase)
         var equalCount = 0
         var heardBuffer: [String] = []
         var writtenBuffer: [String] = []
@@ -52,6 +58,53 @@ public enum CorrectionLearner {
         return rewroteEverything ? [] : learned
     }
 
+    /// Fixes to learn from an explicit History correction.
+    ///
+    /// Only wording the user actually changed (`cleaned` → `corrected`) is considered, and the spoken side
+    /// of every row comes from the raw transcript, i.e. what the recognizer really heard. A change whose
+    /// original words cannot be found in the raw transcript is skipped rather than learned from model output.
+    public static func explicitCorrections(raw: String, cleaned: String, corrected: String) -> [LearnedCorrection] {
+        let userEdits = corrections(heard: cleaned, corrected: corrected)
+        guard !userEdits.isEmpty else { return [] }
+        let rawWords = words(raw).compactMap(spokenForm)
+        let rawEdits = corrections(heard: raw, corrected: corrected, ignoringCase: true)
+        var learned: [LearnedCorrection] = []
+        for edit in userEdits {
+            let written = trimmingSentencePunctuation(edit.written)
+            let candidate: LearnedCorrection?
+            if let heard = occurrence(of: edit.spoken, in: rawWords) {
+                candidate = LearnedCorrection(spoken: heard, written: written)
+            } else {
+                candidate = rawEdits
+                    .first { trimmingSentencePunctuation($0.written).caseInsensitiveCompare(written) == .orderedSame }
+                    .map { LearnedCorrection(spoken: $0.spoken, written: written) }
+            }
+            guard let candidate,
+                  !learned.contains(where: { $0.spoken.caseInsensitiveCompare(candidate.spoken) == .orderedSame }) else { continue }
+            learned.append(candidate)
+        }
+        return learned
+    }
+
+    /// "Arvind." at the end of a sentence is learned as "Arvind"; "e.g." keeps its dots.
+    private static func trimmingSentencePunctuation(_ written: String) -> String {
+        var value = Substring(written)
+        while let last = value.last, ",!?;:".contains(last) { value = value.dropLast() }
+        if value.hasSuffix("."), !value.dropLast().contains(".") { value = value.dropLast() }
+        return value.isEmpty ? written : String(value)
+    }
+
+    /// The raw words matching `phrase` (ignoring case), exactly as they appear in the raw transcript.
+    private static func occurrence(of phrase: String, in rawWords: [String]) -> String? {
+        let target = phrase.split(separator: " ").map { $0.lowercased() }
+        guard !target.isEmpty, rawWords.count >= target.count else { return nil }
+        for start in 0...(rawWords.count - target.count) {
+            let window = rawWords[start..<(start + target.count)]
+            if window.map({ $0.lowercased() }) == target { return window.joined(separator: " ") }
+        }
+        return nil
+    }
+
     /// Adds new fixes and updates an existing row when the same spoken form is corrected again.
     public static func merge(_ learned: [LearnedCorrection], into dictionary: [DictionaryEntry]) -> [DictionaryEntry] {
         var result = dictionary
@@ -81,11 +134,14 @@ public enum CorrectionLearner {
         return stripped.isEmpty ? nil : stripped
     }
 
-    private static func identity(_ word: String) -> String {
-        spokenForm(word) ?? ""
+    private static func identity(_ word: String, ignoringCase: Bool) -> String {
+        let form = spokenForm(word) ?? ""
+        return ignoringCase ? form.lowercased() : form
     }
 
-    private static func align(_ heard: [String], _ corrected: [String]) -> [Step] {
+    private static func align(_ heard: [String], _ corrected: [String], ignoringCase: Bool) -> [Step] {
+        let heardKeys = heard.map { identity($0, ignoringCase: ignoringCase) }
+        let correctedKeys = corrected.map { identity($0, ignoringCase: ignoringCase) }
         let n = heard.count
         let m = corrected.count
         var cost = Array(repeating: Array(repeating: 0, count: m + 1), count: n + 1)
@@ -96,7 +152,7 @@ public enum CorrectionLearner {
         if n > 0 && m > 0 {
             for i in 1...n {
                 for j in 1...m {
-                    if identity(heard[i - 1]) == identity(corrected[j - 1]) {
+                    if heardKeys[i - 1] == correctedKeys[j - 1] {
                         cost[i][j] = cost[i - 1][j - 1]
                     } else {
                         cost[i][j] = min(cost[i - 1][j - 1], cost[i - 1][j], cost[i][j - 1]) + 1
@@ -109,7 +165,7 @@ public enum CorrectionLearner {
         var i = n
         var j = m
         while i > 0 || j > 0 {
-            if i > 0, j > 0, identity(heard[i - 1]) == identity(corrected[j - 1]), cost[i][j] == cost[i - 1][j - 1] {
+            if i > 0, j > 0, heardKeys[i - 1] == correctedKeys[j - 1], cost[i][j] == cost[i - 1][j - 1] {
                 steps.append(.equal)
                 i -= 1
                 j -= 1

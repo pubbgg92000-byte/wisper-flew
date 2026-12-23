@@ -9,12 +9,18 @@ final class AppModel: ObservableObject {
         didSet {
             guard settings != oldValue else { return }
             saveSettings()
-            if settings.historyLimit != oldValue.historyLimit { Task { await reloadHistory() } }
+            if settings.historyLimit != oldValue.historyLimit { Task { await applyHistoryLimit() } }
         }
     }
     @Published var history: [TranscriptEntry] = []
     @Published var stateText = "Ready"
-    @Published var isRecording = false
+    /// The one dictation phase. Home, the menu bar and the overlay all read this value.
+    @Published var phase: DictationPhase = .idle
+    var isRecording: Bool { phase.isListening }
+    /// The recording kept after a failed transcription, if any. Only its description is published.
+    @Published private(set) var failedAudio: FailedAudioInfo? {
+        didSet { if failedAudio != oldValue { onFailedAudioChanged?() } }
+    }
     @Published var permissionRevision = 0
     @Published var launchAtLoginNote: String?
     @Published var permissionWarning: String?
@@ -34,16 +40,24 @@ final class AppModel: ObservableObject {
     var onSettingsChanged: (() -> Void)?
     var onStartStop: (() -> Void)?
     var onCancel: (() -> Void)?
+    var onRetryFailedAudio: (() -> Void)?
+    var onDiscardFailedAudio: (() -> Void)?
+    var onFailedAudioChanged: (() -> Void)?
     var requestDashboard: (() -> Void)?
     /// Called when a Settings shortcut recorder starts/stops capturing, so global shortcuts pause.
     var onShortcutRecording: ((Bool) -> Void)?
 
+    static let lastTranscriptKey = "lastTranscript"
+    /// The most recent result, for "Paste Last Transcript". Written to UserDefaults only while history is kept.
+    private(set) var lastTranscript: String?
+
     private let settingsURL: URL
     private let historyStore: HistoryStore
+    private let failedAudioStore: FailedAudioStore
 
     init(appSupportURL: URL) {
         settingsURL = appSupportURL.appendingPathComponent("settings.json")
-        historyStore = HistoryStore(fileURL: appSupportURL.appendingPathComponent("history.json"), limit: 500)
+        failedAudioStore = FailedAudioStore(directory: appSupportURL.appendingPathComponent("FailedAudio", isDirectory: true))
         var loaded: AppSettings
         if let data = try? Data(contentsOf: settingsURL),
            let decoded = try? JSONDecoder().decode(AppSettings.self, from: data) {
@@ -64,11 +78,19 @@ final class AppModel: ObservableObject {
             loaded.shortcuts = .defaults
             UserDefaults.standard.set(true, forKey: "didAdoptFnHoldShortcut")
         }
+        // The file store keeps exactly as many entries as the setting says, not a larger hidden backlog.
+        historyStore = HistoryStore(fileURL: appSupportURL.appendingPathComponent("history.json"), limit: loaded.historyLimit)
         settings = loaded
+        failedAudio = failedAudioStore.pending()
+        if loaded.historyLimit > 0 {
+            lastTranscript = UserDefaults.standard.string(forKey: Self.lastTranscriptKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: Self.lastTranscriptKey)
+        }
         if migrateShortcut { saveSettings() }
         refreshKeys()
         refreshPermissions()
-        Task { await reloadHistory() }
+        Task { await applyHistoryLimit() }
     }
 
     // MARK: Settings
@@ -186,22 +208,68 @@ final class AppModel: ObservableObject {
         history = Array(all.prefix(max(0, settings.historyLimit)))
     }
 
+    /// Makes the file on disk follow the "Keep N transcripts" setting.
+    private func applyHistoryLimit() async {
+        try? await historyStore.setLimit(settings.historyLimit)
+        if settings.historyLimit <= 0 { UserDefaults.standard.removeObject(forKey: Self.lastTranscriptKey) }
+        await reloadHistory()
+    }
+
     func clearHistory() async {
         try? await historyStore.clear()
         history = []
+        forgetLastTranscript()
     }
 
-    /// Remembers wording fixes from a corrected transcript and applies them on later dictations.
+    func rememberLastTranscript(_ text: String) {
+        lastTranscript = text
+        if settings.historyLimit > 0 {
+            UserDefaults.standard.set(text, forKey: Self.lastTranscriptKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: Self.lastTranscriptKey)
+        }
+    }
+
+    func forgetLastTranscript() {
+        lastTranscript = nil
+        UserDefaults.standard.removeObject(forKey: Self.lastTranscriptKey)
+    }
+
+    // MARK: Failed audio
+
+    /// Keeps the recording of a failed transcription so it can be retried. Replaces any older one.
+    @discardableResult
+    func keepFailedAudio(wav: Data, info: FailedAudioInfo) -> Bool {
+        do {
+            try failedAudioStore.save(wav: wav, info: info)
+            failedAudio = info
+            return true
+        } catch {
+            failedAudio = failedAudioStore.pending()
+            return false
+        }
+    }
+
+    func loadFailedAudio() -> (wav: Data, info: FailedAudioInfo)? {
+        guard let info = failedAudioStore.pending(), let wav = failedAudioStore.loadAudio() else {
+            discardFailedAudio()
+            return nil
+        }
+        return (wav, info)
+    }
+
+    func discardFailedAudio() {
+        failedAudioStore.clear()
+        failedAudio = nil
+    }
+
+    /// Remembers wording fixes from an explicit History correction and applies them on later dictations.
+    /// Nothing is learned automatically, and rows are keyed only by what the raw transcript contained.
     @discardableResult
     func trainCorrection(for entry: TranscriptEntry, corrected: String) async -> Int {
         let written = corrected.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !written.isEmpty else { return 0 }
-        let learned = CorrectionLearner.corrections(heard: entry.rawText, corrected: written)
-            + CorrectionLearner.corrections(heard: entry.cleanedText, corrected: written)
-        var unique: [LearnedCorrection] = []
-        for item in learned where !unique.contains(where: { $0.spoken.caseInsensitiveCompare(item.spoken) == .orderedSame }) {
-            unique.append(item)
-        }
+        let unique = CorrectionLearner.explicitCorrections(raw: entry.rawText, cleaned: entry.cleanedText, corrected: written)
         if !unique.isEmpty {
             settings.dictionary = CorrectionLearner.merge(unique, into: settings.dictionary)
         }
@@ -223,6 +291,7 @@ final class AppModel: ObservableObject {
         let remaining = history.filter { $0.id != entry.id }
         try? await historyStore.replace(with: remaining)
         history = remaining
+        if entry.cleanedText == lastTranscript { forgetLastTranscript() }
     }
 
     func copy(_ text: String) {
@@ -251,8 +320,31 @@ final class AppModel: ObservableObject {
 
     func resetAllData() async {
         await clearHistory()
+        onDiscardFailedAudio?()
+        discardFailedAudio()
         try? FileManager.default.removeItem(at: settingsURL)
         settings = AppSettings()
         saveSettings()
     }
+}
+
+/// How a dictation phase looks. Shared by Home and the menu bar so they always match.
+extension DictationPhase {
+    var menuBarSymbol: String {
+        switch self {
+        case .idle: "waveform"
+        case .listening: "waveform.circle.fill"
+        case .transcribing, .refining, .inserting: "ellipsis.circle"
+        }
+    }
+
+    var homeSymbol: String {
+        switch self {
+        case .idle: "waveform.circle"
+        case .listening: "waveform.circle.fill"
+        case .transcribing, .refining, .inserting: "ellipsis.circle"
+        }
+    }
+
+    var headline: String { self == .idle ? "OpenFlow is ready" : "\(title)…" }
 }

@@ -53,7 +53,7 @@ final class TextCleanerTests: XCTestCase {
 
     func testSimpleSpokenCorrection() {
         let result = TextCleaner().clean("meet on Tuesday sorry Wednesday", dictionary: [], snippets: [])
-        XCTAssertEqual(result, "Wednesday")
+        XCTAssertEqual(result, "Meet on Wednesday", "Only the corrected word is replaced; the rest of the sentence stays")
     }
 
     func testLearnsOnlyTheWordsThatChanged() {

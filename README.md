@@ -8,12 +8,13 @@ This is an independent implementation. It is not affiliated with or endorsed by 
 
 - **Hold Fn to talk.** Hold Fn/🌐, speak, and let go. **Double-tap** for hands-free, then press once more to finish. **Esc** cancels. Every shortcut can be recorded in Settings, including Right ⌥, Right ⌘, Left ⌃, ⌃⌥, ⌥ Space and so on.
 - **Cloud speech-to-text (bring your own key).** Groq `whisper-large-v3-turbo` by default, or OpenAI `gpt-4o-transcribe` / `whisper-1`. Your dictionary is sent as a vocabulary hint.
-- **AI cleanup.** Removes fillers, fixes grammar and punctuation, keeps only the corrected version when you change your mind ("…Tuesday, no wait, Wednesday"), and turns spoken lists into real lists. It only rewrites what you said and never answers it. There are three levels: None, Light, and Full. If the model errors or takes longer than 8 seconds, OpenFlow falls back to the raw transcript plus local rule-based cleanup.
+- **AI cleanup.** Removes fillers, fixes grammar and punctuation, keeps only the corrected version when you change your mind ("…Tuesday, no wait, Wednesday"), and turns spoken lists into real lists. It only rewrites what you said and never answers it. There are three levels: None, Light, and Full. If the model errors, takes longer than 8 seconds, or returns a number, weekday or dictionary term that the transcript does not support, OpenFlow falls back to the raw transcript plus local rule-based cleanup. The local rules only fix a spoken correction when a day, month or number is replaced by another one ("Tuesday sorry Wednesday"); the rest of the sentence is kept.
 - **Context awareness.** The tone follows the frontmost app: casual in Slack, Messages, WhatsApp, and Discord; formal in Mail, Outlook, and Gmail/Outlook in a browser; code-friendly in Xcode, VS Code, Cursor, Terminal, Warp, iTerm, and JetBrains IDEs (identifiers, camelCase/snake_case, and no extra prose). Optionally, selected text is sent as context.
 - **Command mode.** Select text, hold **Fn + Shift**, and say an instruction ("make this more formal", "translate to Hindi", "turn this into bullets"). The selection is replaced with the result.
 - **Dictionary and snippets.** Preferred spellings are used by both the speech model and the cleanup model. Snippet trigger phrases expand to your saved text exactly as written.
-- **Reliable insertion.** OpenFlow pastes with ⌘V and then **restores your previous clipboard**. Without Accessibility, the text stays on the clipboard and OpenFlow tells you why.
-- **Floating pill.** A live waveform shows while recording, followed by the processing state.
+- **Honest insertion.** OpenFlow first writes into the focused field through Accessibility and checks that the field changed; in that case your clipboard is not touched. Otherwise it pastes with ⌘V and then **restores your previous clipboard** (a copy you make in the meantime is kept). The result is reported only after the attempt. When OpenFlow cannot paste (no Accessibility, a password field, the keystroke could not be sent) the text stays on the clipboard and OpenFlow tells you why. Password fields (detected through Accessibility) are not read, copied from, or typed into.
+- **Floating pill.** While recording it shows a live waveform, the elapsed time and your cancel shortcut. After that it shows the real stage (transcribing, refining, inserting) with the length of the recording. It never takes clicks and it follows Reduce Motion.
+- **No silent audio loss.** A recording stops at 20 minutes and what was recorded is transcribed, with a note that the limit was reached. If transcription fails, that one recording is kept so you can **Retry** from Home or the menu bar.
 - **History.** Both the raw and the cleaned text are kept, along with the app and the engine used. History is local, searchable, and can be cleared.
 - **Apple on-device fallback.** With no API key, or when the cloud fails, OpenFlow uses strictly on-device Apple Speech.
 - **API keys stay in the macOS Keychain.** Keys are never written to settings files, UserDefaults, or logs.
@@ -72,6 +73,9 @@ Pressing any other key while you hold a shortcut cancels it, so shortcuts like f
 - **With a Groq or OpenAI key,** each recording (16 kHz mono WAV, held in memory) and its transcript are sent to that provider under your account. The frontmost app name and window title go along for style. Selected text is sent only if you turn that on, or when you use command mode.
 - **Without a key,** recognition runs on your Mac with Apple Speech (on-device only) and cleanup is rule-based. Nothing is uploaded.
 - History and settings live in `~/Library/Application Support/OpenFlow`. API keys live in your login Keychain under the service `dev.openflow.mac.api-keys`.
+- The history file holds no more entries than the "Keep N transcripts" setting. Clearing history also forgets the last transcript used by *Paste Last Transcript*.
+- **Audio is not saved after a successful dictation.** When a transcription fails, or OpenFlow quits before it finishes, that one recording is written to `~/Library/Application Support/OpenFlow/FailedAudio/` so you can retry. It is deleted when a retry delivers the text, when you discard it or cancel the retry, when you dictate again, and by *Reset All OpenFlow Data*. There is never more than one.
+- Dictionary rows are learned only when you save a correction in History, and only for words that were in the raw transcript.
 
 ## Stable signing (keeps permissions across rebuilds)
 
@@ -101,7 +105,7 @@ swift test
 
 Layout:
 
-- `Sources/OpenFlowCore`: provider-neutral logic, all unit-tested. This includes settings, `OpenAICompatibleClient`, `PromptBuilder`, `CleanupEngine`, `ContextStyleResolver`, `HotkeyStateMachine`, `ClipboardTransaction`, `TextCleaner`, and `WAVEncoder`.
+- `Sources/OpenFlowCore`: provider-neutral logic, all unit-tested. This includes settings, `OpenAICompatibleClient`, `PromptBuilder`, `CleanupEngine`, `MeaningGuard`, `ContextStyleResolver`, `HotkeyStateMachine`, `ClipboardTransaction`, `InsertionFlow`, `TextCleaner` (with `PhraseReplacer` and `SelfCorrection`), `CorrectionLearner`, `DictationPhase`, `FailedAudioStore`, and `WAVEncoder`.
 - `Sources/OpenFlowMac`: the macOS integration. `AppDelegate` and `DictationController` orchestrate; `HotkeyMonitor` is the CGEventTap; then `AudioRecorder`, `AppleSpeechTranscriber`, `TextInserter`, `FrontmostContext`, `KeychainStore`, `OverlayPanel`, and the SwiftUI dashboard (`HomeView`, `AISettingsView`, `DashboardView`).
 
 See [PRD.md](PRD.md) for the product definition and roadmap.

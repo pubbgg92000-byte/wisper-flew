@@ -89,8 +89,16 @@ public enum CleanupEngine {
             if OutputSanitizer.looksLikeAnAnswer(raw: trimmed, output: text) {
                 return CleanupOutcome(text: localCleanup(trimmed, settings: settings), usedAI: false, fallbackReason: "Model output looked like an answer, not a rewrite")
             }
-            text = protector.restore(text)
+            // Dictionary first, so the written forms are in place for the check and snippet text is left exactly as saved.
             text = TextCleaner().applyDictionary(text, dictionary: settings.dictionary)
+            let violation = MeaningGuard.violation(
+                raw: protector.protect(trimmed), output: text, dictionary: settings.dictionary,
+                languageCode: ProviderCatalog.whisperLanguageCode(for: settings.localeIdentifier)
+            ) ?? (protector.lostTokens(in: text).isEmpty ? nil : "dropped a snippet")
+            if let violation {
+                return CleanupOutcome(text: localCleanup(trimmed, settings: settings), usedAI: false, fallbackReason: "Model \(violation)")
+            }
+            text = protector.restore(text)
             return CleanupOutcome(text: text, usedAI: true)
         } catch {
             return CleanupOutcome(text: localCleanup(trimmed, settings: settings), usedAI: false, fallbackReason: error.localizedDescription)

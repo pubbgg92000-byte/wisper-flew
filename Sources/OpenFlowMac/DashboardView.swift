@@ -119,7 +119,7 @@ struct DashboardView: View {
                 Stepper("Keep \(model.settings.historyLimit) transcripts", value: $model.settings.historyLimit, in: 0...500, step: 25)
             }
             Section("Privacy") {
-                Text("No OpenFlow account, server or analytics. With a Groq/OpenAI key, each recording and its transcript are sent to that provider under your own account; without a key everything stays on this Mac. History is stored locally in ~/Library/Application Support/OpenFlow.")
+                Text("No OpenFlow account, server or analytics. With a Groq/OpenAI key, each recording and its transcript are sent to that provider under your own account; without a key everything stays on this Mac. History is stored locally in ~/Library/Application Support/OpenFlow. Audio is not saved, except that one recording is kept there when its transcription fails, until a retry works, you discard it, or you dictate again.")
                     .font(.footnote).foregroundStyle(.secondary)
                 Button("Reset All OpenFlow Data", role: .destructive) { Task { await model.resetAllData() } }
             }

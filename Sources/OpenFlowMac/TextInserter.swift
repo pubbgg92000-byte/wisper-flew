@@ -5,8 +5,6 @@ import OpenFlowCore
 /// NSPasteboard adapter for `ClipboardTransaction`.
 final class SystemPasteboard: PasteboardAccess {
     private let pasteboard = NSPasteboard.general
-    /// Ask clipboard managers to ignore OpenFlow's temporary paste contents.
-    var markTransient = false
 
     var changeCount: Int { pasteboard.changeCount }
 
@@ -35,11 +33,17 @@ final class SystemPasteboard: PasteboardAccess {
     }
 
     @discardableResult
-    func writeText(_ text: String) -> Int {
+    func writeText(_ text: String) -> Int { write(text, transient: false) }
+
+    /// Text that is only on the clipboard for one paste: clipboard managers are asked to ignore it.
+    @discardableResult
+    func writeTemporaryText(_ text: String) -> Int { write(text, transient: true) }
+
+    private func write(_ text: String, transient: Bool) -> Int {
         pasteboard.clearContents()
         let item = NSPasteboardItem()
         item.setString(text, forType: .string)
-        if markTransient {
+        if transient {
             item.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
         }
         pasteboard.writeObjects([item])
@@ -49,95 +53,116 @@ final class SystemPasteboard: PasteboardAccess {
     func readText() -> String? { pasteboard.string(forType: .string) }
 }
 
+/// The real Accessibility and keyboard operations behind `InsertionFlow`.
+final class SystemInsertionEnvironment: InsertionEnvironment {
+    var canUseAccessibility: Bool { SystemPermission.accessibilityTrusted }
+    var canPostEvents: Bool { SystemPermission.canPostEvents }
+    func focusedFieldIsSecure() -> Bool { FrontmostContext.focusedFieldIsSecure() }
+    func insertViaAccessibility(_ text: String) -> Bool { FrontmostContext.insertIntoFocusedField(text) }
+    func postPasteShortcut() -> Bool { TextInserter.postKeyCombo(CGKeyCode(kVK_ANSI_V)) }
+}
+
 @MainActor
 final class TextInserter {
-    enum Outcome: Equatable {
-        case pasted
-        case copiedOnly(String)
-    }
-
     /// How long to wait for the target app to read the clipboard before restoring the old contents.
     static let restoreDelay: TimeInterval = 1.2
+    /// How long the target app gets to come forward before text is sent to it.
+    static let activationDelay: TimeInterval = 0.18
 
-    func insert(_ text: String, autoPaste: Bool, restoreClipboard: Bool, targetPID: pid_t? = nil) -> Outcome {
-        let pasteboard = SystemPasteboard()
-        guard autoPaste else {
-            pasteboard.writeText(text)
-            return .copiedOnly("Auto-paste is off — copied to the clipboard.")
-        }
-        guard SystemPermission.accessibilityTrusted || SystemPermission.canPostEvents else {
-            pasteboard.writeText(text)
-            return .copiedOnly("Copied, but not pasted: allow OpenFlow under Privacy & Security → Accessibility, then press ⌘V.")
-        }
-        let pid = targetPID ?? Self.targetProcessID()
-        if let pid, let app = NSRunningApplication(processIdentifier: pid),
-           NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
-            NSApp.yieldActivation(to: app)
-            app.activate()
-        }
-        let canEditField = SystemPermission.accessibilityTrusted
-        let canPressPaste = SystemPermission.canPostEvents
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-            if canEditField, FrontmostContext.insertIntoFocusedField(text) {
-                pasteboard.writeText(text)
-                return
+    private var pendingRestore: ClipboardTransaction?
+    private var restoreWork: DispatchWorkItem?
+
+    /// Inserts `text` into the target app and returns what actually happened, after the attempt.
+    /// `isCancelled` is asked right before anything is written, so a cancelled dictation inserts nothing.
+    func insert(
+        _ text: String, autoPaste: Bool, restoreClipboard: Bool, targetPID: pid_t? = nil,
+        isCancelled: () -> Bool = { false }
+    ) async -> InsertionOutcome {
+        // A paste from a moment ago may still own the clipboard; give the user's contents back first.
+        finishPendingRestore()
+        let environment = SystemInsertionEnvironment()
+        if autoPaste, environment.canUseAccessibility || environment.canPostEvents {
+            let pid = targetPID ?? Self.targetProcessID()
+            if let pid, let app = NSRunningApplication(processIdentifier: pid),
+               NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
+                NSApp.yieldActivation(to: app)
+                app.activate()
             }
-            guard canPressPaste else {
-                pasteboard.writeText(text)
-                return
-            }
-            if restoreClipboard {
-                let transaction = ClipboardTransaction(pasteboard: pasteboard)
-                transaction.begin(text: text)
-                Self.postKeyCombo(CGKeyCode(kVK_ANSI_V))
-                DispatchQueue.main.asyncAfter(deadline: .now() + Self.restoreDelay) {
-                    transaction.finish()
-                    pasteboard.writeText(text)
-                }
-            } else {
-                pasteboard.writeText(text)
-                Self.postKeyCombo(CGKeyCode(kVK_ANSI_V))
-            }
+            try? await Task.sleep(nanoseconds: UInt64(Self.activationDelay * 1_000_000_000))
         }
-        return .pasted
+        let result = InsertionFlow.perform(
+            text: text, autoPaste: autoPaste, restoreClipboard: restoreClipboard,
+            pasteboard: SystemPasteboard(), environment: environment, isCancelled: isCancelled
+        )
+        if let transaction = result.pendingRestore { scheduleRestore(transaction) }
+        return result.outcome
+    }
+
+    /// Puts the user's previous clipboard back once the target app has had time to read the paste.
+    /// The pasted text is not written to the clipboard again, and a copy the user made in the
+    /// meantime is left alone (`ClipboardTransaction.shouldRestore`).
+    private func scheduleRestore(_ transaction: ClipboardTransaction) {
+        pendingRestore = transaction
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated { self?.finishPendingRestore() }
+        }
+        restoreWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.restoreDelay, execute: work)
+    }
+
+    private func finishPendingRestore() {
+        restoreWork?.cancel()
+        restoreWork = nil
+        pendingRestore?.finish()
+        pendingRestore = nil
     }
 
     /// Copies the current selection with ⌘C, returns it, and restores the previous clipboard.
+    /// Never copies out of a password field.
     func copySelection() async -> String? {
-        guard SystemPermission.canPostEvents else { return nil }
+        guard SystemPermission.canPostEvents, !FrontmostContext.focusedFieldIsSecure() else { return nil }
+        finishPendingRestore()
         let pasteboard = SystemPasteboard()
         let saved = pasteboard.snapshotItems()
         let before = pasteboard.changeCount
-        Self.postKeyCombo(CGKeyCode(kVK_ANSI_C))
+        guard Self.postKeyCombo(CGKeyCode(kVK_ANSI_C)) else { return nil }
         var text: String?
+        var copiedChangeCount: Int?
         for _ in 0..<12 {
             try? await Task.sleep(nanoseconds: 50_000_000)
             if pasteboard.changeCount != before {
                 text = pasteboard.readText()
+                copiedChangeCount = pasteboard.changeCount
                 break
             }
         }
-        if pasteboard.changeCount != before { pasteboard.restoreItems(saved) }
+        // Put the user's clipboard back only if nothing else changed it after our copy.
+        if ClipboardTransaction.shouldRestore(ourChangeCount: copiedChangeCount, currentChangeCount: pasteboard.changeCount) {
+            pasteboard.restoreItems(saved)
+        }
         guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         return text
     }
 
-    static func targetProcessID() -> pid_t? {
+    nonisolated static func targetProcessID() -> pid_t? {
         guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
         if app.bundleIdentifier == Bundle.main.bundleIdentifier { return nil }
         return app.processIdentifier
     }
 
-    static func postKeyCombo(_ key: CGKeyCode, flags: CGEventFlags = .maskCommand) {
+    /// Posts a key with Command held. Returns false when the events could not be created.
+    @discardableResult
+    nonisolated static func postKeyCombo(_ key: CGKeyCode, flags: CGEventFlags = .maskCommand) -> Bool {
         // Post a normal Command shortcut. Sending it only to a process id is ignored by
         // browsers and Electron apps, so the text never appears even though we report success.
         let source = CGEventSource(stateID: .combinedSessionState)
         source?.localEventsSuppressionInterval = 0
         guard let down = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: true),
-              let up = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: false) else { return }
+              let up = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: false) else { return false }
         down.flags = flags
         up.flags = flags
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
+        return true
     }
 }

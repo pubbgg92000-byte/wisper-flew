@@ -19,27 +19,42 @@ enum FrontmostContext {
         return context
     }
 
+    /// The selection in the focused control. Password fields are never read.
     static func selectedText(in axApp: AXUIElement) -> String? {
         guard let focused: AXUIElement = copy(axApp, kAXFocusedUIElementAttribute) else { return nil }
         AXUIElementSetMessagingTimeout(focused, 0.25)
+        guard !isSecure(focused) else { return nil }
         guard let text: String = copy(focused, kAXSelectedTextAttribute) else { return nil }
         return text.isEmpty ? nil : text
+    }
+
+    /// True when the keyboard focus is in a password field. Without Accessibility this cannot be
+    /// known and reads as false.
+    static func focusedFieldIsSecure() -> Bool {
+        guard SystemPermission.accessibilityTrusted, let focused = focusedElement() else { return false }
+        return isSecure(focused)
+    }
+
+    private static func focusedElement() -> AXUIElement? {
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, 0.35)
+        guard let focused: AXUIElement = copy(system, kAXFocusedUIElementAttribute) else { return nil }
+        AXUIElementSetMessagingTimeout(focused, 0.35)
+        return focused
+    }
+
+    private static func isSecure(_ element: AXUIElement) -> Bool {
+        SecureFieldPolicy.isSecure(subrole: copy(element, kAXSubroleAttribute))
     }
 
     /// Inserts `text` at the caret in the focused text field, or replaces the current selection.
     /// Returns false for secure fields and for controls that do not accept selected text.
     static func insertIntoFocusedField(_ text: String) -> Bool {
-        guard SystemPermission.accessibilityTrusted else { return false }
-        let system = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(system, 0.35)
-        guard let focused: AXUIElement = copy(system, kAXFocusedUIElementAttribute) else { return false }
+        guard SystemPermission.accessibilityTrusted, let focused = focusedElement() else { return false }
         var pid: pid_t = 0
         AXUIElementGetPid(focused, &pid)
         if pid == ProcessInfo.processInfo.processIdentifier { return false }
-        AXUIElementSetMessagingTimeout(focused, 0.35)
-        if let subrole: String = copy(focused, kAXSubroleAttribute), subrole == kAXSecureTextFieldSubrole {
-            return false
-        }
+        if isSecure(focused) { return false }
         let beforeValue: String? = copy(focused, kAXValueAttribute)
         let beforeSelected: String? = copy(focused, kAXSelectedTextAttribute)
         guard AXUIElementSetAttributeValue(focused, kAXSelectedTextAttribute as CFString, text as CFTypeRef) == .success else { return false }
