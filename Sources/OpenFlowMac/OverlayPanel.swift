@@ -8,6 +8,8 @@ enum OverlayState: Equatable {
     case listening
     case locked
     case command
+    /// Still recording, but the microphone sends nothing.
+    case paused(String)
     case processing(String)
     case success(String)
     case error(String)
@@ -89,7 +91,7 @@ struct OverlayView: View {
             }
         case .success:
             Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-        case .error:
+        case .error, .paused:
             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.yellow)
         }
     }
@@ -128,12 +130,12 @@ struct OverlayView: View {
                         .font(.system(size: 11, weight: .medium)).foregroundStyle(.white.opacity(0.6))
                 }
             }
-        case .success(let text), .error(let text):
+        case .success(let text), .error(let text), .paused(let text):
             Text(text)
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(.white)
                 .lineLimit(1)
-                .frame(maxWidth: 360)
+                .frame(maxWidth: 430)
         }
     }
 
@@ -174,7 +176,7 @@ struct OverlayView: View {
         case .command: .purple
         case .processing: .blue
         case .success: .green
-        case .error: .yellow
+        case .error, .paused: .yellow
         }
     }
 
@@ -184,7 +186,7 @@ struct OverlayView: View {
         case .listening: "OpenFlow listening"
         case .locked: "OpenFlow listening hands-free"
         case .command: "OpenFlow command mode listening"
-        case .processing(let t), .success(let t), .error(let t): "OpenFlow: \(t)"
+        case .processing(let t), .success(let t), .error(let t), .paused(let t): "OpenFlow: \(t)"
         }
     }
 }

@@ -10,7 +10,7 @@ enum FrontmostContext {
     }
 
     /// Same, for an app that is already known. Safe to run off the main thread: it only talks to Accessibility.
-    static func capture(pid: pid_t?, bundleID: String?, appName: String?, includeSelection: Bool) -> AppContext {
+    static func capture(pid: pid_t?, bundleID: String?, appName: String?, includeSelection: Bool, includeSurrounding: Bool = false) -> AppContext {
         var context = AppContext(bundleID: bundleID, appName: appName)
         guard SystemPermission.accessibilityTrusted, let pid else { return context }
         let axApp = AXUIElementCreateApplication(pid)
@@ -21,7 +21,75 @@ enum FrontmostContext {
         if includeSelection {
             context.selectedText = selectedText(in: axApp)
         }
+        if includeSurrounding { context.surrounding = surroundingText(pid: pid, bundleID: bundleID) }
         return context
+    }
+
+    /// A little text before and after the cursor in `pid`'s focused field. Nil for password fields, terminals and
+    /// controls that do not expose their text. Slow apps are cut off by the messaging timeout; call it off the main thread.
+    static func surroundingText(pid: pid_t, bundleID: String?) -> SurroundingText? {
+        guard SystemPermission.accessibilityTrusted, SurroundingTextReader.isAllowed(bundleID: bundleID),
+              pid != ProcessInfo.processInfo.processIdentifier else { return nil }
+        let axApp = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(axApp, 0.15)
+        var focused: AXUIElement? = copy(axApp, kAXFocusedUIElementAttribute)
+        if focused.map({ AXCursorSource(element: $0).selectedRange == nil }) ?? true {
+            // Electron apps keep their accessibility tree off until asked.
+            guard AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue) == .success else { return nil }
+            focused = copy(axApp, kAXFocusedUIElementAttribute)
+        }
+        return focused.flatMap { SurroundingTextReader.read(AXCursorSource(element: $0)) }
+    }
+
+    /// What has keyboard focus right now. Without Accessibility nothing is known.
+    static func focusedTarget() -> FocusedTarget {
+        guard SystemPermission.accessibilityTrusted else { return .unknown }
+        let bundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, 0.25)
+        guard let focused: AXUIElement = copy(system, kAXFocusedUIElementAttribute) else {
+            return FocusedTarget.classify(bundleID: bundleID, role: nil, acceptsText: false)
+        }
+        AXUIElementSetMessagingTimeout(focused, 0.25)
+        var settable: DarwinBoolean = false
+        let known = AXUIElementIsAttributeSettable(focused, kAXSelectedTextAttribute as CFString, &settable) == .success
+        return FocusedTarget.classify(bundleID: bundleID, role: copy(focused, kAXRoleAttribute), acceptsText: known && settable.boolValue)
+    }
+
+    /// Reads just the part of a text control that is asked for, so a huge document is never copied.
+    private struct AXCursorSource: CursorTextSource {
+        let element: AXUIElement
+
+        init(element: AXUIElement) {
+            self.element = element
+            AXUIElementSetMessagingTimeout(element, 0.15)
+        }
+
+        var isSecure: Bool { FrontmostContext.isSecure(element) }
+        var characterCount: Int? { FrontmostContext.copy(element, kAXNumberOfCharactersAttribute) }
+        var placeholder: String? { FrontmostContext.copy(element, kAXPlaceholderValueAttribute) }
+
+        var selectedRange: NSRange? {
+            var value: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &value) == .success,
+                  let value, CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+            var range = CFRange()
+            guard AXValueGetValue(value as! AXValue, .cfRange, &range), range.location >= 0, range.length >= 0 else { return nil }
+            return NSRange(location: range.location, length: range.length)
+        }
+
+        func string(in range: NSRange) -> String? {
+            var cfRange = CFRange(location: range.location, length: range.length)
+            guard let argument = AXValueCreate(.cfRange, &cfRange) else { return nil }
+            var value: CFTypeRef?
+            guard AXUIElementCopyParameterizedAttributeValue(element, kAXStringForRangeParameterizedAttribute as CFString, argument, &value) == .success else { return nil }
+            return value as? String
+        }
+
+        var fullText: String? {
+            if let count = characterCount, count > 200_000 { return nil }
+            return FrontmostContext.copy(element, kAXValueAttribute)
+        }
     }
 
     static func selectedText(in axApp: AXUIElement) -> String? {

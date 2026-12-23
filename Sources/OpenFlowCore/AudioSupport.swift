@@ -37,6 +37,12 @@ public struct SampleAccumulator: Sendable {
         return result
     }
 
+    /// Peak (0...1) of the newest `count` samples, or nil when there are not that many yet.
+    public func recentPeak(_ count: Int) -> Float? {
+        guard count > 0, samples.count >= count else { return nil }
+        return samples[(samples.count - count)...].reduce(Float(0)) { max($0, abs(Float($1)) / 32768) }
+    }
+
     @discardableResult
     public mutating func append(_ buffer: UnsafeBufferPointer<Int16>) -> AppendResult {
         guard !isFull else { return AppendResult(accepted: 0, becameFull: false) }
@@ -116,6 +122,7 @@ public enum AudioMeter {
         public var peak: Float
         /// Normalized loudness for the overlay, 0...1.
         public var level: Float
+        public var rms: Float = 0
     }
 
     public static func measure(_ samples: UnsafeBufferPointer<Int16>) -> Reading {
@@ -129,7 +136,7 @@ public enum AudioMeter {
         }
         let rms = (sum / Float(samples.count)).squareRoot()
         let db = 20 * log10(max(rms, 0.000_01))
-        return Reading(peak: min(1, peak), level: min(1, max(0, (db + 55) / 45)))
+        return Reading(peak: min(1, peak), level: min(1, max(0, (db + 55) / 45)), rms: rms)
     }
 }
 

@@ -58,7 +58,8 @@ public enum CleanupEngine {
             dictionaryTerms: settings.spellingTerms,
             languageName: ProviderCatalog.languageName(for: settings.localeIdentifier),
             hasSnippetTokens: !protector.tokens.isEmpty,
-            profile: settings.profile
+            profile: settings.profile,
+            hasSurroundingText: settings.contextAwareness && context?.surrounding?.isEmpty == false
         )
         let user = PromptBuilder.cleanupUserMessage(
             transcript: protected,
@@ -84,6 +85,9 @@ public enum CleanupEngine {
         do {
             let output = try await withTimeout(timeout) { try await chat(messages) }
             var text = OutputSanitizer.sanitize(output, original: trimmed)
+            if settings.contextAwareness, let near = context?.surrounding {
+                text = CursorJoin.removingEcho(text, raw: trimmed, surrounding: near)
+            }
             guard !text.isEmpty else {
                 return CleanupOutcome(text: localCleanup(trimmed, settings: settings), usedAI: false, fallbackReason: "Model returned empty text")
             }
@@ -92,6 +96,9 @@ public enum CleanupEngine {
             }
             if let reason = CleanupChangeGuard.unsupportedChange(raw: trimmed, output: text, dictionary: settings.dictionary) {
                 return CleanupOutcome(text: localCleanup(trimmed, settings: settings), usedAI: false, fallbackReason: reason)
+            }
+            if settings.contextAwareness, let near = context?.surrounding, CleanupChangeGuard.repeatsSurroundingText(raw: trimmed, output: text, surrounding: near) {
+                return CleanupOutcome(text: localCleanup(trimmed, settings: settings), usedAI: false, fallbackReason: "Model repeated text that was already in the field")
             }
             // Dictionary first, then snippets: an expansion the user wrote is inserted exactly as written.
             text = TextCleaner().applyDictionary(text, dictionary: settings.dictionary)

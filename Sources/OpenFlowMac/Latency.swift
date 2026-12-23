@@ -1,4 +1,5 @@
 import Foundation
+import OpenFlowCore
 import os
 
 /// Timing marks for the "press the shortcut → overlay → microphone" path and for launch.
@@ -22,6 +23,11 @@ enum Latency {
     static func mark(_ label: String) {
         let ms = Double(DispatchTime.now().uptimeNanoseconds &- origin) / 1_000_000
         logger.notice("\(label, privacy: .public) +\(String(format: "%.0f", ms), privacy: .public) ms")
+    }
+
+    /// One line per dictation with every stage after the shortcut is released.
+    static func stages(_ timings: StageTimings) {
+        logger.notice("\(timings.logLine, privacy: .public)")
     }
 
     /// Milliseconds since the process was created by the system.

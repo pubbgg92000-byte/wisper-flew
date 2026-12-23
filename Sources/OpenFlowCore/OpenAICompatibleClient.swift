@@ -86,6 +86,14 @@ public struct OpenAICompatibleClient: Sendable {
 
     // MARK: Network calls
 
+    /// Opens the encrypted connection ahead of time, while the user is still speaking, so the upload does not wait for
+    /// it. Sends no key and no content; the answer is ignored.
+    public static func preconnect(baseURL: URL, session: URLSession = .shared) {
+        var request = URLRequest(url: baseURL.appendingPathComponent("models"), timeoutInterval: 5)
+        request.httpMethod = "HEAD"
+        session.dataTask(with: request).resume()
+    }
+
     public func transcribe(wav: Data, model: String, language: String?, prompt: String?, timeout: TimeInterval = 30) async throws -> String {
         try await transcribeDetailed(wav: wav, model: model, language: language, prompt: prompt, timeout: timeout).text
     }

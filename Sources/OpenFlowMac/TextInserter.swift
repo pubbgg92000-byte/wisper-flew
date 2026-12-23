@@ -5,8 +5,6 @@ import OpenFlowCore
 /// NSPasteboard adapter for `ClipboardTransaction`.
 final class SystemPasteboard: PasteboardAccess {
     private let pasteboard = NSPasteboard.general
-    /// Ask clipboard managers to ignore OpenFlow's temporary paste contents.
-    var markTransient = false
 
     var changeCount: Int { pasteboard.changeCount }
 
@@ -39,9 +37,6 @@ final class SystemPasteboard: PasteboardAccess {
         pasteboard.clearContents()
         let item = NSPasteboardItem()
         item.setString(text, forType: .string)
-        if markTransient {
-            item.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
-        }
         pasteboard.writeObjects([item])
         return pasteboard.changeCount
     }
@@ -52,7 +47,8 @@ final class SystemPasteboard: PasteboardAccess {
 /// macOS side of insertion: Accessibility, ⌘V and ⌘C. The decisions live in `InsertionFlow` (OpenFlowCore).
 @MainActor
 final class TextInserter: InsertionBackend {
-    /// How long to wait for the target app to read the clipboard before restoring the old contents.
+    /// How long to wait for the target app to read the clipboard before restoring the old contents. Electron apps and
+    /// browsers read it asynchronously; restoring too early would paste the old clipboard instead of the dictation.
     static let restoreDelay: TimeInterval = 1.2
 
     private var targetPID: pid_t?
@@ -71,11 +67,14 @@ final class TextInserter: InsertionBackend {
            NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
             NSApp.yieldActivation(to: app)
             app.activate()
+            // Only a real app switch needs time for focus to settle.
+            try? await Task.sleep(nanoseconds: 180_000_000)
         }
-        try? await Task.sleep(nanoseconds: 180_000_000)
     }
 
     func focusedFieldIsSecure() -> Bool { FrontmostContext.focusedFieldIsSecure() }
+
+    func focusedTarget() -> FocusedTarget { FrontmostContext.focusedTarget() }
 
     func insertViaAccessibility(_ text: String) -> Bool { FrontmostContext.insertIntoFocusedField(text) }
 
@@ -90,8 +89,6 @@ final class TextInserter: InsertionBackend {
         if let pendingRestore { _ = pendingRestore(); self.pendingRestore = nil }
         self.targetPID = targetPID
         let pasteboard = SystemPasteboard()
-        // Ask clipboard managers to ignore the temporary paste text when it will be swapped back.
-        pasteboard.markTransient = autoPaste && restoreClipboard
         let result = await InsertionFlow.perform(
             text: text, autoPaste: autoPaste, restoreClipboard: restoreClipboard,
             backend: self, pasteboard: pasteboard, shouldContinue: shouldContinue

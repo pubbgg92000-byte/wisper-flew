@@ -23,6 +23,10 @@ struct RecordedAudio {
     var preRoll: TimeInterval = 0
     /// True when the microphone was already open and delivering sound when the shortcut was pressed.
     var startedWarm = false
+    /// RMS level of the whole recording, 0...1.
+    var rms: Float = 0
+    /// Recorded from an iPhone or iPad (Continuity).
+    var isContinuity = false
 }
 
 enum RecorderError: LocalizedError {
@@ -51,6 +55,8 @@ final class AudioRecorder: @unchecked Sendable {
     static let preRollSeconds: TimeInterval = 0.7
     /// If a microphone never delivers real sound, stop waiting for it after this long and carry on.
     static let readyTimeout: TimeInterval = 2.5
+    /// An iPhone microphone that sends only exact zeros for this long is paused. A cold one does so for up to ~1.8 s.
+    static let phonePausedAfter: TimeInterval = 2.5
 
     /// Called on the main queue with a normalized level (0...1) roughly 40 times a second.
     var onLevel: ((Float) -> Void)?
@@ -59,7 +65,13 @@ final class AudioRecorder: @unchecked Sendable {
     var onCapReached: (() -> Void)?
     /// Called once on the main queue when real microphone sound is arriving for the current recording. This is the
     /// moment it is safe to speak: for a cold Bluetooth microphone it is about a second after the key press.
-    var onFirstAudio: (() -> Void)?
+    /// The value is false when no real sound ever came and the recording carries on without it.
+    var onFirstAudio: ((Bool) -> Void)?
+    /// Called on the main queue when the iPhone microphone in use for the current recording turns out to be paused.
+    /// If it is resumed, `onFirstAudio` is called again.
+    var onPhonePaused: (() -> Void)?
+    /// Called on the main queue whenever the microphone's status changes.
+    var onStatusChanged: ((MicrophoneStatus) -> Void)?
 
     /// Every engine start/stop runs here, off the main thread: starting a microphone can block for 100 ms to over a
     /// second (a Bluetooth headset switching profile), and the main thread must stay free to draw the overlay and
@@ -92,8 +104,12 @@ final class AudioRecorder: @unchecked Sendable {
     private var signalNotified = false
     private var preRollSamples = 0
     private var startedWarm = false
-    private var keepOpen = false
-    private var idleMinutes = 0
+    /// When the microphone may stay open between dictations.
+    private var policy = MicrophoneKeepReady()
+    /// Since when the open microphone has delivered nothing but exact zeros. Nil once real sound arrives.
+    private var zerosSince: Date?
+    private var openedContinuity = false
+    private var phonePausedNotified = false
     /// The chosen microphone's unique ID, or nil for the system default.
     private var inputUID: String?
     /// The screen is locked or the Mac/display is asleep: the kept-open microphone is closed until the user is back.
@@ -106,6 +122,11 @@ final class AudioRecorder: @unchecked Sendable {
     // Audio queue only.
     private var watchdog: DispatchSourceTimer?
     private var deviceChangeWork: DispatchWorkItem?
+    /// Closed engines waiting to be freed (see `retire`).
+    private var retired: [(engine: AVAudioEngine, at: Date)] = []
+    private var lastDeviceChange = Date.distantPast
+    private var lastStatus: MicrophoneStatus?
+    private var lastOpenAttempt = Date.distantPast
     private var deviceListeners: [(AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
 
     init() {
@@ -139,10 +160,15 @@ final class AudioRecorder: @unchecked Sendable {
                 if !lock.withLock({ capturing }) {
                     closeEngine()
                     Latency.note("Kept-open microphone closed: screen locked or Mac asleep")
+                    publishStatus()
                 }
             } else {
-                // Give Bluetooth a moment to settle after wake/unlock, then reopen.
-                audioQueue.asyncAfter(deadline: .now() + 1.0) { [self] in armIfAllowed() }
+                // Give Bluetooth a moment to settle after wake/unlock, then reopen, if the warm window is still running.
+                audioQueue.asyncAfter(deadline: .now() + 1.0) { [self] in
+                    closeIfIdleExpired()
+                    lock.withLock { policy.resetBackoff() }
+                    armIfAllowed()
+                }
             }
         }
     }
@@ -160,14 +186,20 @@ final class AudioRecorder: @unchecked Sendable {
     }
 
     private func devicesChanged() {
+        lastDeviceChange = Date()
         deviceChangeWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, !self.lock.withLock({ self.capturing }) else { return }
-            guard self.lock.withLock({ self.keepOpen && !self.suspended }) else { return }
+            // A released microphone stays released, whatever is plugged in.
+            guard self.lock.withLock({ self.policy.mayOpen(now: Date()) && !self.suspended }) else { self.publishStatus(); return }
             // Opening a headset's microphone itself changes the device list; ignore changes that leave us on the
             // right, still-running device.
             let wanted = AudioInputInfo.selected(uid: self.lock.withLock { self.inputUID })
             if self.lock.withLock({ self.engineOpen }), self.engine?.isRunning == true, wanted?.uid == self.openedDeviceUID { return }
+            // Trying to open a headset's microphone changes the device list too. Only a change that was not caused by
+            // our own attempt means "try again now"; otherwise a dead headset would be retried in a tight loop.
+            if Date().timeIntervalSince(self.lastOpenAttempt) > 4 { self.lock.withLock { self.policy.resetBackoff() } }
+            guard self.lock.withLock({ self.policy.mayRetry(now: Date()) }) else { self.publishStatus(); return }
             Latency.note("Microphone devices changed: reopening the kept-open microphone")
             self.closeEngine()
             self.armIfAllowed()
@@ -187,21 +219,72 @@ final class AudioRecorder: @unchecked Sendable {
     }
 
     private func watchdogTick() {
-        let (keep, away, busy, open, last, opened) = lock.withLock { (keepOpen, suspended, capturing, engineOpen, lastBufferAt, engineOpenedAt) }
+        closeIfIdleExpired()
+        let (keep, away, busy, open, last, opened) = lock.withLock { (policy.mayOpen(now: Date()), suspended, capturing, engineOpen, lastBufferAt, engineOpenedAt) }
         guard keep, !away, !busy, Self.selectedInputIsSlowToStart(uid: lock.withLock { inputUID }) else { return }
         let now = Date()
         let running = engine?.isRunning ?? false
         let stalled = open && running && (last.map { now.timeIntervalSince($0) > 3 } ?? (opened.map { now.timeIntervalSince($0) > 6 } ?? true))
-        guard !open || !running || stalled else { return }
-        Latency.note(stalled ? "Watchdog: kept-open microphone stopped delivering audio; reopening" : "Watchdog: microphone was not open; opening it")
+        guard !open || !running || stalled else {
+            if last != nil { lock.withLock { policy.resetBackoff() } }
+            publishStatus()
+            return
+        }
+        if stalled {
+            // It opened but delivers nothing: that is a failed attempt too.
+            let delay = lock.withLock { policy.openFailed(now: now) }
+            Latency.note("Watchdog: kept-open microphone stopped delivering audio; closing it, next try in \(Int(delay)) s")
+            closeEngine()
+            publishStatus()
+            return
+        }
+        guard lock.withLock({ policy.mayRetry(now: now) }) else { return }
+        Latency.note("Watchdog: microphone was not open; opening it")
         closeEngine()
         armIfAllowed()
+    }
+
+    /// Releases the kept-open microphone once nothing has been dictated for the chosen time.
+    private func closeIfIdleExpired() {
+        guard lock.withLock({ !capturing && policy.expireIfDue(now: Date()) }) else { return }
+        idleWork?.cancel(); idleWork = nil
+        closeEngine()
+        Latency.note("Kept-open microphone released after being idle; it stays closed until the next dictation")
+        publishStatus()
+    }
+
+    /// Works out what the microphone is doing and tells the main thread when that changed (audio queue only).
+    private func publishStatus() {
+        let (busy, open, enabled, released, until, failures, paused) = lock.withLock {
+            (capturing, engineOpen, policy.enabled, policy.closedByIdleTimeout, policy.warmUntil, policy.failures, isPhonePaused)
+        }
+        let status: MicrophoneStatus
+        if busy { status = .recording }
+        else if !enabled { status = .off }
+        else if AudioInputInfo.selected(uid: lock.withLock { inputUID }).map({ !$0.slowToStart }) ?? false { status = .startsQuickly }
+        else if released { status = .released }
+        else if open { status = paused ? .phonePaused : .warm(until: until) }
+        else { status = failures > 0 ? .unreachable : .released }
+        guard status != lastStatus else { return }
+        if status == .phonePaused { Latency.note("The kept-open iPhone microphone is paused: it delivers only zeros") }
+        lastStatus = status
+        DispatchQueue.main.async { [weak self] in self?.onStatusChanged?(status) }
+    }
+
+    /// Call with `lock` held.
+    private var isPhonePaused: Bool {
+        openedContinuity && engineOpen && (zerosSince.map { Date().timeIntervalSince($0) >= Self.phonePausedAfter } ?? false)
     }
 
     var isRunning: Bool { lock.withLock { engineOpen } }
 
     /// True when the microphone is already open and delivering sound, so a recording can begin at once.
-    var isReadyNow: Bool { lock.withLock { engineOpen && signalSeen } }
+    var isReadyNow: Bool { lock.withLock { engineOpen && signalSeen && !isPhonePaused } }
+
+    /// Peak of the last `seconds` of the current recording, and of all of it. Nil until there is that much audio.
+    func trailingPeak(seconds: TimeInterval) -> (recent: Float?, overall: Float) {
+        lock.withLock { (accumulator.recentPeak(Int(seconds * Double(Self.sampleRate))), peak) }
+    }
 
     /// Throws when the microphone permission is missing. Cheap; safe to call on the main thread.
     func preflight() throws {
@@ -215,8 +298,10 @@ final class AudioRecorder: @unchecked Sendable {
         audioQueue.async { [self] in
             // When "Keep microphone ready" is on, armIfAllowed() opens the real engine right away;
             // creating a second throwaway engine can race with CoreAudio's IOThread startup.
-            guard !lock.withLock({ keepOpen || engineOpen || capturing }) else { return }
-            guard let selected = AudioInputInfo.selected(uid: lock.withLock { inputUID }) else { return }
+            guard !lock.withLock({ policy.mayOpen(now: Date()) || engineOpen || capturing }) else { return }
+            // Not for Bluetooth or iPhone microphones: just creating the engine makes macOS renegotiate the headset's
+            // audio format, which can take seconds and interrupts what is playing.
+            guard let selected = AudioInputInfo.selected(uid: lock.withLock { inputUID }), !selected.slowToStart else { return }
             let engine = AVAudioEngine()
             let input = engine.inputNode
             if let unit = input.audioUnit {
@@ -225,6 +310,7 @@ final class AudioRecorder: @unchecked Sendable {
             }
             _ = input.outputFormat(forBus: 0)
             engine.prepare()
+            retire(engine)
         }
     }
 
@@ -236,7 +322,9 @@ final class AudioRecorder: @unchecked Sendable {
     func configure(keepReady: Bool, idleMinutes minutes: Int, inputUID uid: String?) {
         let deviceChanged = lock.withLock { () -> Bool in
             let changed = inputUID != uid
-            keepOpen = keepReady; idleMinutes = max(0, minutes); inputUID = uid
+            policy.configure(enabled: keepReady, idleMinutes: minutes, now: Date())
+            inputUID = uid
+            if changed { policy.resetBackoff() }
             return changed
         }
         audioQueue.async { [self] in
@@ -248,19 +336,44 @@ final class AudioRecorder: @unchecked Sendable {
                 idleWork?.cancel(); idleWork = nil
                 closeEngine()
             }
+            publishStatus()
         }
     }
 
-    /// Whether the microphone OpenFlow records from (the chosen one, else the system default) is Bluetooth.
+    /// "Release Mic Now": closes the kept-open microphone until the next dictation.
+    func releaseNow() {
+        audioQueue.async { [self] in
+            guard !lock.withLock({ capturing }) else { return }
+            lock.withLock { policy.release() }
+            idleWork?.cancel(); idleWork = nil
+            closeEngine()
+            Latency.note("Kept-open microphone released by the user")
+            publishStatus()
+        }
+    }
+
+    /// "Warm Up Mic": opens the microphone and starts a new warm window.
+    func warmUp() {
+        audioQueue.async { [self] in
+            guard !lock.withLock({ capturing }) else { return }
+            lock.withLock { policy.arm(now: Date()) }
+            armIfAllowed()
+            scheduleIdleClose()
+        }
+    }
+
     /// Whether the microphone OpenFlow records from is slow to start and so worth keeping open: a Bluetooth headset
     /// or an iPhone/iPad used as a microphone (Continuity).
     static func selectedInputIsSlowToStart(uid: String?) -> Bool { AudioInputInfo.selected(uid: uid)?.slowToStart ?? false }
 
-    /// Opens the microphone ahead of time (audio queue only).
+    /// Opens the microphone ahead of time, when the warm window and the retry backoff allow it (audio queue only).
+    /// Never extends the warm window.
     private func armIfAllowed() {
-        guard lock.withLock({ keepOpen && !capturing && !engineOpen && !suspended }),
+        defer { publishStatus() }
+        guard lock.withLock({ policy.mayRetry(now: Date()) && !capturing && !engineOpen && !suspended }),
               AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
               Self.selectedInputIsSlowToStart(uid: lock.withLock { inputUID }) else { return }
+        defer { lastOpenAttempt = Date() }
         do {
             try openEngine()
             let device = AudioInputInfo.selected(uid: lock.withLock { inputUID })
@@ -268,32 +381,33 @@ final class AudioRecorder: @unchecked Sendable {
             scheduleIdleClose()
         } catch {
             engine = nil
+            lock.withLock { engineOpen = false }
+            let delay = lock.withLock { policy.openFailed(now: Date()) }
+            Latency.note("Could not open the microphone; next try in \(Int(delay)) s")
         }
     }
 
+    /// Sets the timer for the end of the warm window. The watchdog checks the same deadline, so a timer that was
+    /// paused while the Mac slept cannot keep the microphone open.
     private func scheduleIdleClose() {
         idleWork?.cancel(); idleWork = nil
-        let (minutes, open) = lock.withLock { (idleMinutes, keepOpen && engineOpen) }
-        guard open, minutes > 0 else { return }
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, !self.lock.withLock({ self.capturing }) else { return }
-            self.closeEngine()
-            Latency.note("Kept-open microphone closed after being idle")
-        }
+        let (until, open) = lock.withLock { (policy.warmUntil, policy.enabled && engineOpen) }
+        guard open, let until else { return }
+        let work = DispatchWorkItem { [weak self] in self?.closeIfIdleExpired() }
         idleWork = work
-        audioQueue.asyncAfter(deadline: .now() + Double(minutes) * 60, execute: work)
+        audioQueue.asyncAfter(deadline: .now() + max(0, until.timeIntervalSinceNow) + 0.05, execute: work)
     }
 
     /// The engine was reconfigured by the system (headset reconnected, sample rate changed). It normally keeps
     /// running; if it stopped, start it again so a kept-open or in-progress recording carries on.
     private func engineConfigurationChanged(_ changed: AnyObject?) {
         guard let engine, changed === engine || changed == nil, !engine.isRunning else { return }
-        let (wasCapturing, keep) = lock.withLock { (capturing, keepOpen) }
+        let (wasCapturing, keep) = lock.withLock { (capturing, policy.mayOpen(now: Date())) }
         guard wasCapturing || keep else { return }
         guard restartsThisCapture < 3 else { return }
         restartsThisCapture += 1
         teardownEngine()
-        try? openEngine()
+        do { try openEngine() } catch { lock.withLock { engineOpen = false; signalSeen = false } }
     }
 
     // MARK: Recording
@@ -307,30 +421,37 @@ final class AudioRecorder: @unchecked Sendable {
             guard currentSession == token else { DispatchQueue.main.async { completion(.success(false)) }; return }
             idleWork?.cancel(); idleWork = nil
             restartsThisCapture = 0
+            lock.withLock { policy.dictationStarted(now: Date()) }
+            // A kept-open engine that has died must not be mistaken for a live microphone.
+            let (open, last) = lock.withLock { (engineOpen, lastBufferAt) }
+            if open, !(engine?.isRunning ?? false) || (last.map { Date().timeIntervalSince($0) > 1.5 } ?? false) { closeEngine() }
             let warm = beginCapture(token: token)
+            defer { publishStatus() }
             do {
                 if !lock.withLock({ engineOpen }) { try openEngine() }
             } catch {
-                lock.withLock { capturing = false }
+                lock.withLock { capturing = false; engineOpen = false; _ = policy.openFailed(now: Date()) }
+                lastOpenAttempt = Date()
                 DispatchQueue.main.async { completion(.failure(error)) }
                 return
             }
             DispatchQueue.main.async { [weak self] in
                 completion(.success(warm))
-                if warm { self?.deliverReady(token) }
+                if warm { self?.deliverReady(token, real: true) }
             }
             if !warm {
                 // A microphone that never produces real sound (muted, or a headset that failed to switch) must not
                 // leave the pill waiting forever: carry on and let the silence check report it.
                 audioQueue.asyncAfter(deadline: .now() + Self.readyTimeout) { [self] in
+                    // A paused iPhone reports itself (see `process`): do not pretend it is listening.
                     let late = lock.withLock { () -> Bool in
-                        guard captureID == token, capturing, !signalNotified else { return false }
+                        guard captureID == token, capturing, !signalNotified, !(openedContinuity && zerosSince != nil) else { return false }
                         signalNotified = true
                         return true
                     }
                     if late {
                         Latency.mark("Microphone never delivered real sound; carrying on")
-                        DispatchQueue.main.async { [weak self] in self?.deliverReady(token) }
+                        DispatchQueue.main.async { [weak self] in self?.deliverReady(token, real: false) }
                     }
                 }
             }
@@ -345,7 +466,8 @@ final class AudioRecorder: @unchecked Sendable {
             peak = 0
             startedAt = Date()
             captureID = token
-            let warm = engineOpen && signalSeen
+            let warm = engineOpen && signalSeen && !isPhonePaused
+            phonePausedNotified = false
             startedWarm = warm
             signalNotified = warm
             preRollSamples = 0
@@ -363,9 +485,9 @@ final class AudioRecorder: @unchecked Sendable {
         }
     }
 
-    private func deliverReady(_ token: Int) {
+    private func deliverReady(_ token: Int, real: Bool) {
         guard isCurrent(token) else { return }
-        onFirstAudio?()
+        onFirstAudio?(real)
     }
 
     /// Stops recording and hands back the audio on the main queue. Nothing here blocks the main thread: the engine
@@ -373,6 +495,8 @@ final class AudioRecorder: @unchecked Sendable {
     func stop(completion: @escaping (RecordedAudio) -> Void) {
         _ = nextSession()
         audioQueue.async { [self] in
+            lock.withLock { policy.dictationEnded(now: Date()) }
+            defer { publishStatus() }
             let stay = shouldStayOpen()
             if stay {
                 // The microphone stays open: from now on its audio goes back into the rolling buffer.
@@ -391,13 +515,14 @@ final class AudioRecorder: @unchecked Sendable {
     func cancel() {
         _ = nextSession()
         audioQueue.async { [self] in
-            lock.withLock { capturing = false; accumulator.reset(); peak = 0 }
+            lock.withLock { capturing = false; accumulator.reset(); peak = 0; policy.dictationEnded(now: Date()) }
+            defer { publishStatus() }
             if shouldStayOpen() { scheduleIdleClose() } else { closeEngine() }
         }
     }
 
     private func shouldStayOpen() -> Bool {
-        guard lock.withLock({ keepOpen && engineOpen && !suspended }) else { return false }
+        guard lock.withLock({ policy.enabled && engineOpen && !suspended }) else { return false }
         return Self.selectedInputIsSlowToStart(uid: lock.withLock { inputUID })
     }
 
@@ -421,7 +546,9 @@ final class AudioRecorder: @unchecked Sendable {
             startLatency: latency,
             leadingSilence: Double(trimmed.trimmed) / rate,
             preRoll: Double(pre) / rate,
-            startedWarm: warm
+            startedWarm: warm,
+            rms: captured.withUnsafeBufferPointer { AudioMeter.measure($0).rms },
+            isContinuity: lock.withLock { openedContinuity }
         )
     }
 
@@ -451,6 +578,8 @@ final class AudioRecorder: @unchecked Sendable {
         // is meaningless without a device.
         guard let selected = AudioInputInfo.selected(uid: lock.withLock { inputUID }) else { throw RecorderError.noInputDevice }
         let engine = AVAudioEngine()
+        var started = false
+        defer { if !started { retire(engine) } }
         let input = engine.inputNode
         // Always bind AUHAL directly to the resolved input device (even when using the system default).
         // Leaving CurrentDevice unset makes macOS create a CADefaultDeviceAggregate combining the default
@@ -473,6 +602,8 @@ final class AudioRecorder: @unchecked Sendable {
             ring.reset()
             lastBufferAt = nil
             engineOpenedAt = Date()
+            zerosSince = nil
+            openedContinuity = selected.continuity
         }
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
             self?.process(buffer, converter: converter)
@@ -489,6 +620,7 @@ final class AudioRecorder: @unchecked Sendable {
             engine.reset()
             throw error
         }
+        started = true
         self.engine = engine
     }
 
@@ -503,13 +635,31 @@ final class AudioRecorder: @unchecked Sendable {
             engine.reset()
         }, &ignored)
         self.engine = nil
+        retire(engine)
         if flush { flushConverter() }
         converter = nil
     }
 
+    /// Keeps a stopped engine alive for a while before freeing it. Stopping a Bluetooth microphone makes macOS switch
+    /// the headset's profile, and AVAudioEngine handles the resulting device events later, on its own queue, without
+    /// keeping itself alive: freeing it straight away crashed the app (EXC_BAD_ACCESS in AVAudioIOUnit's
+    /// property listener). A stopped engine holds no microphone and shows no indicator. Audio queue only.
+    private func retire(_ engine: AVAudioEngine) {
+        retired.append((engine, Date()))
+        audioQueue.asyncAfter(deadline: .now() + 10.5) { [weak self] in self?.freeRetiredEngines() }
+    }
+
+    private func freeRetiredEngines() {
+        guard Date().timeIntervalSince(lastDeviceChange) > 3 else {
+            audioQueue.asyncAfter(deadline: .now() + 3.5) { [weak self] in self?.freeRetiredEngines() }
+            return
+        }
+        retired.removeAll { Date().timeIntervalSince($0.at) >= 10 }
+    }
+
     private func closeEngine() {
         teardownEngine()
-        lock.withLock { engineOpen = false; signalSeen = false; ring.reset() }
+        lock.withLock { engineOpen = false; signalSeen = false; zerosSince = nil; ring.reset() }
     }
 
     /// Pull any samples the converter was still holding so the end of the utterance is not dropped.
@@ -558,24 +708,33 @@ final class AudioRecorder: @unchecked Sendable {
         let chunk = UnsafeBufferPointer(start: data, count: count)
         let reading = AudioMeter.measure(chunk)
         let hasSignal = DigitalSilence.hasSignal(chunk)
-        let outcome = lock.withLock { () -> (capturing: Bool, id: Int, accepted: Int, becameFull: Bool, signalNow: Bool) in
-            if hasSignal { signalSeen = true }
+        let outcome = lock.withLock { () -> (capturing: Bool, id: Int, accepted: Int, becameFull: Bool, signalNow: Bool, pausedNow: Bool) in
+            if hasSignal { signalSeen = true; zerosSince = nil } else if zerosSince == nil { zerosSince = Date() }
             lastBufferAt = Date()
             guard capturing else {
                 ring.append(chunk)
-                return (false, 0, 0, false, false)
+                return (false, 0, 0, false, false, false)
             }
             if firstBufferAt == nil { firstBufferAt = Date() }
             peak = max(peak, reading.peak)
             let result = accumulator.append(chunk)
-            let signalNow = hasSignal && !signalNotified
-            if signalNow { signalNotified = true }
-            return (true, captureID, result.accepted, result.becameFull, signalNow)
+            let signalNow = hasSignal && (!signalNotified || phonePausedNotified)
+            if signalNow { signalNotified = true; phonePausedNotified = false }
+            let pausedNow = !phonePausedNotified && isPhonePaused
+            if pausedNow { phonePausedNotified = true }
+            return (true, captureID, result.accepted, result.becameFull, signalNow, pausedNow)
         }
         guard outcome.capturing else { return }
         if outcome.signalNow {
             Latency.mark("Real microphone sound arrived")
-            DispatchQueue.main.async { [weak self] in self?.deliverReady(outcome.id) }
+            DispatchQueue.main.async { [weak self] in self?.deliverReady(outcome.id, real: true) }
+        }
+        if outcome.pausedNow {
+            Latency.mark("The iPhone microphone is paused: only zeros are arriving")
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isCurrent(outcome.id) else { return }
+                self.onPhonePaused?()
+            }
         }
         if outcome.accepted > 0 {
             let level = reading.level

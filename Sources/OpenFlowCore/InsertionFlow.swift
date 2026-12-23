@@ -6,6 +6,7 @@ public enum CopyReason: Equatable, Sendable {
     case needsAccessibility
     case secureField
     case pasteNotPosted
+    case noTextField
 
     public var message: String {
         switch self {
@@ -17,6 +18,8 @@ public enum CopyReason: Equatable, Sendable {
             "A password field has focus, so OpenFlow did not paste. The text is on the clipboard — press ⌘V where you want it."
         case .pasteNotPosted:
             "Copied, but macOS did not let OpenFlow press ⌘V. Press ⌘V yourself."
+        case .noTextField:
+            "Copied to clipboard — click a text field and press ⌘V"
         }
     }
 }
@@ -49,6 +52,8 @@ public protocol InsertionBackend: AnyObject {
     func prepareTarget() async
     /// True when the focused control is a password / secure text field.
     func focusedFieldIsSecure() -> Bool
+    /// Whether the focused control can take text.
+    func focusedTarget() -> FocusedTarget
     /// Replaces the selection through Accessibility; true only when the change was verified.
     func insertViaAccessibility(_ text: String) -> Bool
     /// Posts ⌘V; false if the key events could not be created.
@@ -79,6 +84,8 @@ public enum InsertionFlow {
         guard shouldContinue() else { return InsertionResult(outcome: .cancelled, restoreClipboard: nil) }
 
         if backend.focusedFieldIsSecure() { return copied(.secureField) }
+        // Focus is certainly not on a text field: pasting would lose the words, so leave them ready to paste.
+        if backend.focusedTarget() == .notEditable { return copied(.noTextField) }
 
         if backend.canUseAccessibility, backend.insertViaAccessibility(text) {
             return InsertionResult(outcome: .inserted, restoreClipboard: nil)
@@ -90,13 +97,13 @@ public enum InsertionFlow {
             transaction.begin(text: text)
             guard backend.postPaste() else {
                 // Paste never happened: leave the transcript on the clipboard so ⌘V works.
-                return InsertionResult(outcome: .copied(.pasteNotPosted), restoreClipboard: nil)
+                return copied(.pasteNotPosted)
             }
             return InsertionResult(outcome: .pasted(restoresClipboard: true), restoreClipboard: { transaction.finish() })
         }
 
-        pasteboard.writeText(text)
-        guard backend.postPaste() else { return InsertionResult(outcome: .copied(.pasteNotPosted), restoreClipboard: nil) }
+        pasteboard.writeTemporaryText(text)
+        guard backend.postPaste() else { return copied(.pasteNotPosted) }
         return InsertionResult(outcome: .pasted(restoresClipboard: false), restoreClipboard: nil)
     }
 }

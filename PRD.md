@@ -318,3 +318,16 @@ A new macOS user can install OpenFlow, complete permissions, dictate into the to
 | Reliable learning in VS Code / Warp | **Menu Bar → Fix Last Dictation…** (and Home button) jumps straight to **History** with the newest dictation open for **Save & Learn**, recording directly into active learned words. `FrontmostContext` also tries `AXManualAccessibility` and parameterized range reads for Electron/Chromium fields, and filters placeholder text (`kAXPlaceholderValueAttribute`). |
 | Safety guards | `EditDetector`, `CorrectionLearner`, and `LearnedVocabulary` reject chat placeholders (e.g. `Queue another message…`), full-field replacements with no shared words, and number-changing rules (`207 → 208`, `S3 → S4`). Migration v4 cleans invalid pending placeholder corrections and seeds the profile once. |
 | Optional Voice setup | **Personalize → Voice setup**: 4 editable sentences built from the user's own terms; records via the existing `AudioRecorder`, transcribes raw speech, diffs with `VoiceSetupAnalyzer`, and lets the user approve corrections to save locally. Does not retrain the cloud speech model. |
+
+### 0.16 — Smart microphone, latency and cursor context (implemented, 24 Dec 2026)
+
+| Capability | Implementation |
+|---|---|
+| Warm window | `MicrophoneKeepReady` (Core, tested) owns every "may the microphone be open" decision. Default 15 minutes after the last dictation; released state blocks watchdog, wake and device changes. Nothing opens at launch. Retry backoff 5/15/30/60 s, also for a device that opens but stays silent. |
+| Menu bar | Live `MicrophoneStatus`, **Keep Microphone Ready**, **Release Mic Now** / **Warm Up Mic**. |
+| Latency | `StageTimings` line per dictation. Release tail ends at 0.28 s when the voice has stopped (0.45 s at most); no focus wait when the target app is already in front; provider connection opened at key-down; context read during speech and the tail. Upload stays 16 kHz mono 16-bit WAV. |
+| Cursor context | `SurroundingTextReader` (200 before / 100 after); given to cleanup as data, with rules in the system prompt; `CursorJoin` adds missing spaces; output that repeats field text is rejected. |
+| Clipboard | Transient, auto-generated and concealed markers on paste-only text; restore on by default (1.2 s, skipped when the clipboard changed). |
+| Feedback | Cold-start sound at first real audio; peak and RMS logged for every dropped clip; paused iPhone named; no text field → copied with instructions. |
+| Migration | `settingsVersion` 5: idle time 0 → 15 with keep-ready on, clipboard restore on. |
+| Later | Streaming recognition over WebSocket (OpenAI Realtime, Deepgram) would remove most of `asrMs`; it needs a second provider. |

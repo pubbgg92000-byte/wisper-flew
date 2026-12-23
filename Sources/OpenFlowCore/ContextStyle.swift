@@ -20,12 +20,15 @@ public struct AppContext: Sendable, Equatable {
     public var appName: String?
     public var windowTitle: String?
     public var selectedText: String?
+    /// Text around the cursor. Nil when it is off, unreadable, or not allowed (password fields, terminals).
+    public var surrounding: SurroundingText?
 
-    public init(bundleID: String? = nil, appName: String? = nil, windowTitle: String? = nil, selectedText: String? = nil) {
+    public init(bundleID: String? = nil, appName: String? = nil, windowTitle: String? = nil, selectedText: String? = nil, surrounding: SurroundingText? = nil) {
         self.bundleID = bundleID
         self.appName = appName
         self.windowTitle = windowTitle
         self.selectedText = selectedText
+        self.surrounding = surrounding
     }
 
     public var style: ContextStyle { ContextStyleResolver.style(bundleID: bundleID, windowTitle: windowTitle) }

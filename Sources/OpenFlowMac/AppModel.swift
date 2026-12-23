@@ -24,6 +24,8 @@ final class AppModel: ObservableObject {
     /// The one source of truth for what dictation is doing. Home, the menu bar and the overlay all read it.
     @Published var stage: DictationStage = .idle
     @Published var isRecording = false
+    /// What the microphone is doing, for the menu bar and Settings.
+    @Published var microphoneStatus: MicrophoneStatus = .off
     /// A failed transcription kept its audio on disk and can be retried.
     @Published var retryAvailable = false
     @Published var permissionRevision = 0
@@ -54,6 +56,8 @@ final class AppModel: ObservableObject {
     var onSettingsChanged: (() -> Void)?
     var onStartStop: (() -> Void)?
     var onCancel: (() -> Void)?
+    var onReleaseMicrophone: (() -> Void)?
+    var onWarmUpMicrophone: (() -> Void)?
     var onRetry: (() -> Void)?
     var onDiscardRetry: (() -> Void)?
     var requestDashboard: (() -> Void)?
@@ -111,6 +115,10 @@ final class AppModel: ObservableObject {
         } catch {
             stateText = "Could not save settings: \(error.localizedDescription)"
         }
+    }
+
+    var microphoneStatusTitle: String {
+        microphoneStatus.title { $0.formatted(date: .omitted, time: .shortened) }
     }
 
     // MARK: Permissions

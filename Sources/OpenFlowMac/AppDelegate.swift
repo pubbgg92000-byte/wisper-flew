@@ -13,6 +13,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var retryItem: NSMenuItem?
     private var pasteLastItem: NSMenuItem?
     private var fixLastItem: NSMenuItem?
+    private var micStatusItem: NSMenuItem?
+    private var keepReadyItem: NSMenuItem?
+    private var micActionItem: NSMenuItem?
     private var stageObservers: [AnyCancellable] = []
     private var dashboardWindow: NSWindow?
     private lazy var model = AppModel(appSupportURL: Self.appSupportURL)
@@ -34,6 +37,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.onCancel = { [weak self] in self?.controller.cancelFromUI() }
         model.onRetry = { [weak self] in self?.controller.retryLastTake() }
         model.onDiscardRetry = { [weak self] in self?.controller.discardRetry() }
+        model.onReleaseMicrophone = { [weak self] in self?.controller.releaseMicrophone() }
+        model.onWarmUpMicrophone = { [weak self] in self?.controller.warmUpMicrophone() }
         model.requestDashboard = { [weak self] in self?.showDashboard() }
         model.onStartPractice = { [weak self] onLevel, onError in
             self?.controller.startPracticeRecording(onLevel: onLevel, onError: onError) ?? false
@@ -49,7 +54,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         stageObservers = [
             model.$stage.receive(on: RunLoop.main).sink { [weak self] _ in self?.refreshMenu() },
             model.$retryAvailable.receive(on: RunLoop.main).sink { [weak self] _ in self?.refreshMenu() },
-            model.$history.receive(on: RunLoop.main).sink { [weak self] _ in self?.refreshMenu() }
+            model.$history.receive(on: RunLoop.main).sink { [weak self] _ in self?.refreshMenu() },
+            model.$microphoneStatus.receive(on: RunLoop.main).sink { [weak self] _ in self?.refreshMenu() },
+            model.$settings.receive(on: RunLoop.main).sink { [weak self] _ in self?.refreshMenu() }
         ]
         syncLaunchAtLogin()
         startHotkeys()
@@ -127,6 +134,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pasteLastItem = menu.addItem(withTitle: "Paste Last Transcript", action: #selector(pasteLast), keyEquivalent: "")
         fixLastItem = menu.addItem(withTitle: "Fix Last Dictation…", action: #selector(fixLastDictation), keyEquivalent: "")
         menu.addItem(.separator())
+        micStatusItem = menu.addItem(withTitle: "Mic: Off", action: nil, keyEquivalent: "")
+        micStatusItem?.isEnabled = false
+        keepReadyItem = menu.addItem(withTitle: "Keep Microphone Ready", action: #selector(toggleKeepReady), keyEquivalent: "")
+        micActionItem = menu.addItem(withTitle: "Warm Up Mic", action: #selector(micAction), keyEquivalent: "")
+        menu.addItem(.separator())
         menu.addItem(withTitle: "Quit OpenFlow", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.autoenablesItems = false
         statusItem.menu = menu
@@ -142,6 +154,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         retryItem?.isEnabled = model.retryAvailable && stage == .idle
         pasteLastItem?.isEnabled = stage == .idle
         fixLastItem?.isEnabled = stage == .idle && !model.history.isEmpty
+        let mic = model.microphoneStatus
+        micStatusItem?.title = model.microphoneStatusTitle
+        keepReadyItem?.state = model.settings.keepMicrophoneReady ? .on : .off
+        micActionItem?.title = mic.canRelease ? "Release Mic Now" : "Warm Up Mic"
+        micActionItem?.isHidden = !(mic.canRelease || mic.canWarmUp)
+        micActionItem?.isEnabled = stage == .idle
         let symbol: String
         switch stage {
         case .idle: symbol = "waveform"
@@ -171,6 +189,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func cancelFromMenu() { controller.cancelFromUI() }
 
     @objc private func retryFromMenu() { controller.retryLastTake() }
+
+    @objc private func toggleKeepReady() { model.settings.keepMicrophoneReady.toggle() }
+    @objc private func micAction() {
+        if model.microphoneStatus.canRelease { controller.releaseMicrophone() } else { controller.warmUpMicrophone() }
+    }
 
     @objc private func pasteLast() { controller.pasteLastTranscript() }
     @objc private func fixLastDictation() { model.openFixLastDictation() }

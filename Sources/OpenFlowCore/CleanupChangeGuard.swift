@@ -127,6 +127,17 @@ public enum CleanupChangeGuard {
         return nil
     }
 
+    /// True when the model copied the text next to the cursor into its answer, which would insert it twice.
+    public static func repeatsSurroundingText(raw: String, output: String, surrounding: SurroundingText) -> Bool {
+        func flat(_ text: String) -> String {
+            text.lowercased().components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
+        }
+        let said = flat(raw), written = flat(output)
+        return [String(flat(surrounding.before).suffix(24)), String(flat(surrounding.after).prefix(24))].contains { piece in
+            piece.count >= 12 && written.contains(piece) && !said.contains(piece)
+        }
+    }
+
     private static func containsWord(_ haystack: String, _ needle: String) -> Bool {
         let pattern = "(?<![\\p{L}\\p{N}_])\(NSRegularExpression.escapedPattern(for: needle))(?![\\p{L}\\p{N}_])"
         return haystack.range(of: pattern, options: .regularExpression) != nil

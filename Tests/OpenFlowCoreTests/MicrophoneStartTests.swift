@@ -65,10 +65,10 @@ final class MicrophoneStartTests: XCTestCase {
         XCTAssertEqual(prepared.analysis.gain, 1)
     }
 
-    func testMicrophoneReadyIsOnByDefaultAndStaysOpenWhileInUse() throws {
+    func testMicrophoneReadyIsOnByDefaultWithAFifteenMinuteWindow() throws {
         let decoded = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
         XCTAssertTrue(decoded.keepMicrophoneReady)
-        XCTAssertEqual(decoded.keepMicrophoneReadyMinutes, 0)
+        XCTAssertEqual(decoded.keepMicrophoneReadyMinutes, 15)
         XCTAssertNil(decoded.inputDeviceUID)
     }
 
@@ -78,7 +78,7 @@ final class MicrophoneStartTests: XCTestCase {
         XCTAssertFalse(settings.keepMicrophoneReady)
         XCTAssertTrue(SettingsMigration.apply(to: &settings))
         XCTAssertTrue(settings.keepMicrophoneReady)
-        XCTAssertEqual(settings.keepMicrophoneReadyMinutes, 0)
+        XCTAssertEqual(settings.keepMicrophoneReadyMinutes, 15)
         // Once migrated, the user's own choice sticks.
         settings.keepMicrophoneReady = false
         XCTAssertFalse(SettingsMigration.apply(to: &settings))

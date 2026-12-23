@@ -135,7 +135,7 @@ public struct ModifierChord: OptionSet, Sendable {
 
 public struct AppSettings: Codable, Sendable, Equatable {
     /// Bumped when a release changes defaults that existing settings files must be moved to (see `SettingsMigration`).
-    public static let currentVersion = 4
+    public static let currentVersion = 5
     public var settingsVersion = AppSettings.currentVersion
     /// Locale such as "en-US", or `AppSettings.autoLanguage` to let the cloud model detect it.
     public var localeIdentifier = Locale.current.identifier
@@ -170,6 +170,9 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var contextAwareness = true
     /// Send the currently selected text (if readable through Accessibility) as context.
     public var useSelectedTextAsContext = false
+    /// Read a little text around the cursor so capitals, spacing and names match what is already there. It is sent to
+    /// the cleanup model together with the transcript. Never read from password fields or terminals.
+    public var useSurroundingText = true
     /// Use Apple on-device speech if the cloud request fails.
     public var appleSpeechFallback = true
 
@@ -185,12 +188,12 @@ public struct AppSettings: Codable, Sendable, Equatable {
     // Microphone
     /// Keep a slow-starting microphone (Bluetooth, or an iPhone/iPad used as a microphone) open between dictations, remembering the last second or so, so speech is caught
     /// from the moment the shortcut is pressed. A Bluetooth headset otherwise needs 1–2 s to bring up its microphone
-    /// link, and everything said in that time is lost. On by default (0.14). Costs: macOS shows its orange microphone
-    /// indicator while it is open, and the headset's sound is call quality while it is open.
+    /// link, and everything said in that time is lost. It stays open only for `keepMicrophoneReadyMinutes` after the
+    /// last dictation (0.16). While it is open macOS shows its orange microphone indicator and a headset plays at call quality.
     public var keepMicrophoneReady = true
-    /// Close the kept-open microphone after this many idle minutes. 0 means never while the Mac is in use; it always
-    /// closes when the screen locks or the Mac sleeps, and reopens when you are back.
-    public var keepMicrophoneReadyMinutes = 0
+    /// Release the kept-open microphone this many minutes after the last dictation. 0 means never while the Mac is in
+    /// use. It also closes when the screen locks or the Mac sleeps.
+    public var keepMicrophoneReadyMinutes = MicrophoneKeepReady.defaultIdleMinutes
     /// Unique ID of the microphone to dictate with, or nil to follow the system's default input.
     public var inputDeviceUID: String?
 
@@ -248,7 +251,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
              historyLimit, dictionary, snippets, provider, groqTranscriptionModel, groqCleanupModel,
              openAITranscriptionModel, openAICleanupModel, contextAwareness, useSelectedTextAsContext,
              appleSpeechFallback, settingsVersion, autoLearn, learnThreshold, learnedWords,
-             keepMicrophoneReady, keepMicrophoneReadyMinutes, inputDeviceUID, profile
+             keepMicrophoneReady, keepMicrophoneReadyMinutes, inputDeviceUID, profile, useSurroundingText
     }
 
     public init(from decoder: Decoder) throws {
@@ -292,6 +295,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         keepMicrophoneReady = try values.decodeIfPresent(Bool.self, forKey: .keepMicrophoneReady) ?? defaults.keepMicrophoneReady
         keepMicrophoneReadyMinutes = max(0, try values.decodeIfPresent(Int.self, forKey: .keepMicrophoneReadyMinutes) ?? defaults.keepMicrophoneReadyMinutes)
         inputDeviceUID = try values.decodeIfPresent(String.self, forKey: .inputDeviceUID)
+        useSurroundingText = try values.decodeIfPresent(Bool.self, forKey: .useSurroundingText) ?? defaults.useSurroundingText
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -321,6 +325,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         try c.encode(openAICleanupModel, forKey: .openAICleanupModel)
         try c.encode(contextAwareness, forKey: .contextAwareness)
         try c.encode(useSelectedTextAsContext, forKey: .useSelectedTextAsContext)
+        try c.encode(useSurroundingText, forKey: .useSurroundingText)
         try c.encode(appleSpeechFallback, forKey: .appleSpeechFallback)
         try c.encode(settingsVersion, forKey: .settingsVersion)
         try c.encode(autoLearn, forKey: .autoLearn)
@@ -358,6 +363,15 @@ public enum SettingsMigration {
             } else if settings.profile.accentNote.isEmpty {
                 settings.profile.accentNote = PersonalProfile.defaultAccentNote(for: settings.localeIdentifier)
             }
+        }
+        if settings.settingsVersion < 5 {
+            // 0.16: the microphone is kept ready for 15 minutes after a dictation instead of all day. People who had
+            // turned it off because it never closed get the new behavior once; after that their choice sticks.
+            if settings.keepMicrophoneReadyMinutes == 0 {
+                settings.keepMicrophoneReadyMinutes = MicrophoneKeepReady.defaultIdleMinutes
+                settings.keepMicrophoneReady = true
+            }
+            settings.restoreClipboard = true
         }
         settings.settingsVersion = AppSettings.currentVersion
         return true
