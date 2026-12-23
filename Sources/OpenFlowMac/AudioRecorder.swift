@@ -590,11 +590,18 @@ final class AudioRecorder: @unchecked Sendable {
             AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &id, UInt32(MemoryLayout<AudioDeviceID>.size))
         }
         openedDeviceUID = selected.uid
-        let format = input.outputFormat(forBus: 0)
+        let output = input.outputFormat(forBus: 0)
         let hardware = input.inputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0,
-              hardware.sampleRate > 0, hardware.channelCount > 0,
-              hardware.sampleRate == format.sampleRate, hardware.channelCount == format.channelCount else { throw RecorderError.noInputDevice }
+        // Binding CurrentDevice updates the hardware format immediately. The node output format can keep the system
+        // default (JBL Flip 4 at 8 kHz) while the iPhone mic is 48 kHz; requiring them to match refused the iPhone.
+        let format = CaptureFormatChoice.useHardwareFormat(
+            hardwareRate: hardware.sampleRate, hardwareChannels: Int(hardware.channelCount),
+            outputRate: output.sampleRate, outputChannels: Int(output.channelCount)
+        ) ? hardware : output
+        guard format.sampleRate > 0, format.channelCount > 0 else { throw RecorderError.noInputDevice }
+        if hardware.sampleRate != output.sampleRate || hardware.channelCount != output.channelCount {
+            Latency.note("Microphone format: hardware \(Int(hardware.sampleRate)) Hz/\(hardware.channelCount) ch, engine \(Int(output.sampleRate)) Hz/\(output.channelCount) ch; capturing at \(Int(format.sampleRate)) Hz")
+        }
         guard let converter = AVAudioConverter(from: format, to: target) else { throw RecorderError.converterUnavailable }
         self.converter = converter
         lock.withLock {
@@ -758,6 +765,9 @@ enum AudioInputInfo {
         var id: String { uid }; var uid: String; var deviceID: AudioDeviceID; var name: String; var bluetooth: Bool
         /// An iPhone or iPad used as the Mac's microphone (Continuity Camera), over USB or wirelessly.
         var continuity: Bool = false
+        /// Bluetooth speakerphone at call quality (8–16 kHz). Slow to start and a poor dictation mic.
+        var callQuality: Bool = false
+        var sampleRate: Double = 0
         /// Slow to start, so "Keep microphone ready" keeps it open: Bluetooth headsets and Continuity (iPhone) mics.
         var slowToStart: Bool { bluetooth || continuity }
     }
@@ -776,10 +786,16 @@ enum AudioInputInfo {
         inputDevices().first { $0.uid == uid }?.deviceID
     }
 
-    /// The chosen microphone when it is connected, else the system default.
+    /// The chosen microphone when it is connected. With no choice, prefer an iPhone/iPad Continuity mic, then a
+    /// full-quality input over a Bluetooth speakerphone, then the system default.
     static func selected(uid: String?) -> Device? {
-        if let uid, let device = inputDevices().first(where: { $0.uid == uid }) { return device }
-        return defaultInput()
+        let devices = inputDevices()
+        let candidates = devices.map {
+            MicrophoneCandidate(uid: $0.uid, name: $0.name, bluetooth: $0.bluetooth, continuity: $0.continuity, callQuality: $0.callQuality)
+        }
+        let fallback = defaultInput()
+        guard let picked = MicrophoneChoice.uid(chosen: uid, devices: candidates, defaultUID: fallback?.uid) else { return fallback }
+        return devices.first { $0.uid == picked } ?? fallback
     }
 
     private static func inputChannels(_ device: AudioDeviceID) -> Int {
@@ -806,9 +822,20 @@ enum AudioInputInfo {
         var size = UInt32(MemoryLayout<UInt32>.size)
         var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyTransportType, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
         AudioObjectGetPropertyData(device, &address, 0, nil, &size, &transport)
+        let name = string(kAudioObjectPropertyName) ?? "Microphone"
         let bluetooth = MicrophoneReadiness.isBluetooth(transport: transport)
-        let continuity = MicrophoneReadiness.isContinuity(transport: transport)
-        return Device(uid: uid, deviceID: device, name: string(kAudioObjectPropertyName) ?? "Microphone", bluetooth: bluetooth, continuity: continuity)
+        let continuity = MicrophoneReadiness.isContinuity(transport: transport, name: name, uid: uid)
+        let sampleRate = nominalSampleRate(device)
+        let callQuality = MicrophoneReadiness.isCallQuality(bluetooth: bluetooth, sampleRate: sampleRate)
+        return Device(uid: uid, deviceID: device, name: name, bluetooth: bluetooth, continuity: continuity, callQuality: callQuality, sampleRate: sampleRate)
+    }
+
+    private static func nominalSampleRate(_ device: AudioDeviceID) -> Double {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyNominalSampleRate, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var value = 0.0
+        var size = UInt32(MemoryLayout<Double>.size)
+        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &value) == noErr else { return 0 }
+        return value
     }
 
     static func defaultInput() -> Device? {
@@ -827,6 +854,7 @@ enum AudioInputInfo {
         size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
         address = AudioObjectPropertyAddress(mSelector: kAudioObjectPropertyName, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
         AudioObjectGetPropertyData(device, &address, 0, nil, &size, &name)
-        return describe(device) ?? Device(uid: "", deviceID: device, name: (name?.takeRetainedValue() as String?) ?? "Microphone", bluetooth: bluetooth)
+        let resolvedName = (name?.takeRetainedValue() as String?) ?? "Microphone"
+        return describe(device) ?? Device(uid: "", deviceID: device, name: resolvedName, bluetooth: bluetooth, continuity: MicrophoneReadiness.looksLikePhoneMicrophone(name: resolvedName, uid: ""), callQuality: bluetooth, sampleRate: 0)
     }
 }

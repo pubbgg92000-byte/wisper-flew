@@ -30,6 +30,7 @@ struct HomeView: View {
                 Label(model.engineSummary, systemImage: model.effectiveProvider == .appleOnDevice ? "lock.laptopcomputer" : "cloud")
                     .font(.callout).foregroundStyle(.secondary)
 
+                if model.phoneAttachedWithoutMic { phoneMicMissingBanner }
                 if model.inputIsSlowToStart && !model.settings.keepMicrophoneReady { bluetoothMicBanner }
                 if needsAttention { attentionBanner }
                 if model.settings.shortcuts.pushToTalk.modifiers.contains(.fn) && !globeOK { globeBanner }
@@ -39,6 +40,17 @@ struct HomeView: View {
             .padding(24)
             .frame(maxWidth: .infinity)
         }
+    }
+
+    private var phoneMicMissingBanner: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("iPhone is plugged in, but its microphone is not available", systemImage: "iphone.slash")
+                .font(.headline).foregroundStyle(.orange)
+            Text("Unlock the iPhone, keep Bluetooth on, and reconnect Continuity Camera. If you previously disconnected it, unplug the cable and plug it back in. OpenFlow will then use the iPhone microphone automatically.")
+                .font(.callout)
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Color.orange.opacity(0.12)))
     }
 
     private var bluetoothMicBanner: some View {

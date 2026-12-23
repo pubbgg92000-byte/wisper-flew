@@ -238,6 +238,71 @@ public enum MicrophoneReadiness {
 
     public static func isBluetooth(transport: UInt32) -> Bool { bluetoothTransports.contains(transport) }
     public static func isContinuity(transport: UInt32) -> Bool { continuityTransports.contains(transport) }
+    /// Continuity mics sometimes report an unknown transport. The device name still says iPhone or iPad.
+    public static func isContinuity(transport: UInt32, name: String, uid: String) -> Bool {
+        isContinuity(transport: transport) || looksLikePhoneMicrophone(name: name, uid: uid)
+    }
+    public static func looksLikePhoneMicrophone(name: String, uid: String) -> Bool {
+        let n = name.lowercased()
+        let u = uid.lowercased()
+        return n.contains("iphone") || n.contains("ipad") || u.contains("iphone") || u.contains("ipad")
+    }
+    /// Bluetooth speakerphones (JBL, Echo, and similar) drop to 8–16 kHz call quality and take many seconds to start.
+    public static func isCallQuality(bluetooth: Bool, sampleRate: Double) -> Bool {
+        bluetooth && sampleRate > 0 && sampleRate <= 16_000
+    }
     /// Built-in, USB, wired and virtual microphones start in about 100 ms and are not kept open.
     public static func isSlowToStart(transport: UInt32) -> Bool { isBluetooth(transport: transport) || isContinuity(transport: transport) }
+    public static func isSlowToStart(transport: UInt32, name: String, uid: String) -> Bool {
+        isBluetooth(transport: transport) || isContinuity(transport: transport, name: name, uid: uid)
+    }
+}
+
+/// One connected input, used to pick which microphone OpenFlow records from.
+public struct MicrophoneCandidate: Equatable, Sendable {
+    public var uid: String
+    public var name: String
+    public var bluetooth: Bool
+    public var continuity: Bool
+    public var callQuality: Bool
+
+    public init(uid: String, name: String, bluetooth: Bool, continuity: Bool, callQuality: Bool) {
+        self.uid = uid
+        self.name = name
+        self.bluetooth = bluetooth
+        self.continuity = continuity
+        self.callQuality = callQuality
+    }
+}
+
+/// Picks the microphone OpenFlow records from.
+public enum MicrophoneChoice {
+    /// A chosen UID wins when that device is still connected. Otherwise an iPhone or iPad Continuity mic is preferred,
+    /// then a full-quality input over a Bluetooth speakerphone, then the system default.
+    public static func uid(chosen: String?, devices: [MicrophoneCandidate], defaultUID: String?) -> String? {
+        if let chosen, devices.contains(where: { $0.uid == chosen }) { return chosen }
+        if let phone = devices.first(where: { $0.continuity }) { return phone.uid }
+        if let fallback = defaultUID, let def = devices.first(where: { $0.uid == fallback }) {
+            if def.callQuality, let better = devices.first(where: { !$0.callQuality && !$0.bluetooth }) {
+                return better.uid
+            }
+            return def.uid
+        }
+        return devices.first(where: { !$0.callQuality })?.uid ?? devices.first?.uid ?? defaultUID
+    }
+}
+
+/// After AUHAL is bound to a chosen device, AVAudioEngine's output format can still describe the system default
+/// (for example an 8 kHz Bluetooth speaker) while the hardware format is the chosen microphone. Capture must follow
+/// the hardware format, or the tap delivers no buffers.
+public enum CaptureFormatChoice {
+    public static func hardwareIsUsable(sampleRate: Double, channelCount: Int) -> Bool {
+        sampleRate > 0 && channelCount > 0
+    }
+
+    /// Prefer the bound device's hardware format whenever it is usable.
+    public static func useHardwareFormat(hardwareRate: Double, hardwareChannels: Int, outputRate: Double, outputChannels: Int) -> Bool {
+        hardwareIsUsable(sampleRate: hardwareRate, channelCount: hardwareChannels)
+            || !(outputRate > 0 && outputChannels > 0)
+    }
 }

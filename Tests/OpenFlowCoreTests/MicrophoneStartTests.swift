@@ -118,4 +118,44 @@ final class MicrophoneReadinessTests: XCTestCase {
             XCTAssertFalse(MicrophoneReadiness.isSlowToStart(transport: code(t)), t)
         }
     }
+
+    func testIPhoneMicrophoneIsRecognisedByNameWhenTransportIsUnknown() {
+        XCTAssertTrue(MicrophoneReadiness.isContinuity(transport: code("unkn"), name: "Arvind's iPhone Microphone", uid: "abc"))
+        XCTAssertTrue(MicrophoneReadiness.looksLikePhoneMicrophone(name: "iPad Microphone", uid: "x"))
+        XCTAssertFalse(MicrophoneReadiness.looksLikePhoneMicrophone(name: "JBL Flip 4", uid: "98-52-3D-DD-4C-C8:input"))
+        XCTAssertTrue(MicrophoneReadiness.isCallQuality(bluetooth: true, sampleRate: 8_000))
+        XCTAssertFalse(MicrophoneReadiness.isCallQuality(bluetooth: true, sampleRate: 48_000))
+        XCTAssertFalse(MicrophoneReadiness.isCallQuality(bluetooth: false, sampleRate: 8_000))
+    }
+}
+
+final class MicrophoneChoiceTests: XCTestCase {
+    private let jbl = MicrophoneCandidate(uid: "jbl", name: "JBL Flip 4", bluetooth: true, continuity: false, callQuality: true)
+    private let phone = MicrophoneCandidate(uid: "phone", name: "Arvind's iPhone Microphone", bluetooth: false, continuity: true, callQuality: false)
+    private let yeti = MicrophoneCandidate(uid: "yeti", name: "Yeti", bluetooth: false, continuity: false, callQuality: false)
+
+    func testAutomaticPicksIPhoneOverBluetoothSpeaker() {
+        XCTAssertEqual(MicrophoneChoice.uid(chosen: nil, devices: [jbl, phone], defaultUID: "jbl"), "phone")
+    }
+
+    func testChosenMicrophoneWinsWhenConnected() {
+        XCTAssertEqual(MicrophoneChoice.uid(chosen: "jbl", devices: [jbl, phone], defaultUID: "jbl"), "jbl")
+    }
+
+    func testMissingChoiceFallsBackToIPhoneThenDefault() {
+        XCTAssertEqual(MicrophoneChoice.uid(chosen: "gone", devices: [jbl, phone], defaultUID: "jbl"), "phone")
+        XCTAssertEqual(MicrophoneChoice.uid(chosen: "gone", devices: [jbl], defaultUID: "jbl"), "jbl")
+    }
+
+    func testSpeakerphoneLosesToAFullQualityMicWhenNoPhoneIsPresent() {
+        XCTAssertEqual(MicrophoneChoice.uid(chosen: nil, devices: [jbl, yeti], defaultUID: "jbl"), "yeti")
+        XCTAssertEqual(MicrophoneChoice.uid(chosen: nil, devices: [jbl], defaultUID: "jbl"), "jbl")
+    }
+
+    func testCaptureFollowsHardwareFormatWhenEngineStillShowsTheDefaultSpeaker() {
+        XCTAssertTrue(CaptureFormatChoice.useHardwareFormat(hardwareRate: 48_000, hardwareChannels: 1, outputRate: 8_000, outputChannels: 1))
+        XCTAssertTrue(CaptureFormatChoice.hardwareIsUsable(sampleRate: 48_000, channelCount: 1))
+        XCTAssertFalse(CaptureFormatChoice.hardwareIsUsable(sampleRate: 0, channelCount: 0))
+        XCTAssertFalse(CaptureFormatChoice.useHardwareFormat(hardwareRate: 0, hardwareChannels: 0, outputRate: 16_000, outputChannels: 1))
+    }
 }

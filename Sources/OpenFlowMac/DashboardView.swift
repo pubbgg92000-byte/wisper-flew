@@ -35,6 +35,9 @@ struct DashboardView: View {
         if let name = model.inputDeviceName {
             let kind = model.inputIsBluetooth ? "Bluetooth" : (model.inputIsContinuity ? "iPhone/iPad" : "not Bluetooth")
             text += " Dictating with: \(name) (\(kind)\(model.inputIsSlowToStart ? ", slow to start" : ", starts quickly, so it is not kept open"))."
+            if model.settings.inputDeviceUID == nil {
+                text += " Automatic picks the iPhone or iPad microphone when it is connected, so a Bluetooth speaker is not used."
+            }
         }
         return text
     }
@@ -143,7 +146,7 @@ struct DashboardView: View {
             }
             Section("Microphone") {
                 Picker("Dictate with", selection: $model.settings.inputDeviceUID) {
-                    Text("System default").tag(String?.none)
+                    Text("Automatic (iPhone when connected)").tag(String?.none)
                     ForEach(model.inputDevices) { device in
                         Text(device.name + (device.bluetooth ? " (Bluetooth)" : (device.continuity ? " (iPhone/iPad)" : ""))).tag(String?.some(device.uid))
                     }

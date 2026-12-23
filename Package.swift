@@ -22,7 +22,8 @@ let package = Package(
                 .linkedFramework("Speech"),
                 .linkedFramework("ApplicationServices"),
                 .linkedFramework("ServiceManagement"),
-                .linkedFramework("Security")
+                .linkedFramework("Security"),
+                .linkedFramework("IOKit")
             ]
         ),
         .testTarget(name: "OpenFlowCoreTests", dependencies: ["OpenFlowCore", "OpenFlowObjC"])

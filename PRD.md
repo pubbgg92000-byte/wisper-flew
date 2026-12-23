@@ -331,3 +331,12 @@ A new macOS user can install OpenFlow, complete permissions, dictate into the to
 | Feedback | Cold-start sound at first real audio; peak and RMS logged for every dropped clip; paused iPhone named; no text field → copied with instructions. |
 | Migration | `settingsVersion` 5: idle time 0 → 15 with keep-ready on, clipboard restore on. |
 | Later | Streaming recognition over WebSocket (OpenAI Realtime, Deepgram) would remove most of `asrMs`; it needs a second provider. |
+
+### 0.16.1 — Prefer the iPhone microphone (24 Dec 2026)
+
+| Capability | Implementation |
+|---|---|
+| Automatic input | With no chosen microphone, OpenFlow records from a connected iPhone/iPad Continuity mic (transport `ccwd`/`ccwl`, or a name containing iPhone/iPad) instead of following a Bluetooth speakerphone default. A chosen UID still wins. |
+| Missing Continuity mic | If an iPhone/iPad is on USB but its microphone is not in CoreAudio, Home explains unlocking the phone and reconnecting Continuity Camera. |
+| Call-quality fallback | A Bluetooth input at 8–16 kHz loses to a full-quality mic when no phone mic is present. |
+| Bound-device format | After AUHAL is bound to the chosen mic, capture uses that device's hardware format even when the engine output format still shows the system default (8 kHz Bluetooth). |

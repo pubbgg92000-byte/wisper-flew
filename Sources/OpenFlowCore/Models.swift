@@ -194,7 +194,8 @@ public struct AppSettings: Codable, Sendable, Equatable {
     /// Release the kept-open microphone this many minutes after the last dictation. 0 means never while the Mac is in
     /// use. It also closes when the screen locks or the Mac sleeps.
     public var keepMicrophoneReadyMinutes = MicrophoneKeepReady.defaultIdleMinutes
-    /// Unique ID of the microphone to dictate with, or nil to follow the system's default input.
+    /// Unique ID of the microphone to dictate with, or nil to pick automatically: an iPhone/iPad Continuity mic when
+    /// one is connected, otherwise a full-quality input, otherwise the system default.
     public var inputDeviceUID: String?
 
     /// Legacy flag kept for older callers: true unless cleanup is off.

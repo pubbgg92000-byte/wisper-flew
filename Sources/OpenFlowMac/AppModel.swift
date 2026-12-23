@@ -47,6 +47,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var inputIsContinuity = false
     /// Microphones that are connected now, for the picker in Settings.
     @Published private(set) var inputDevices: [AudioInputInfo.Device] = []
+    /// An iPhone or iPad is plugged in over USB, but Continuity Camera is not offering its microphone.
+    @Published private(set) var phoneAttachedWithoutMic = false
 
     // API keys: only presence is published; the key itself stays in the Keychain.
     @Published private(set) var storedKeys: Set<AIProvider> = []
@@ -140,6 +142,8 @@ final class AppModel: ObservableObject {
         if (device?.bluetooth ?? false) != inputIsBluetooth { inputIsBluetooth = device?.bluetooth ?? false }
         if (device?.slowToStart ?? false) != inputIsSlowToStart { inputIsSlowToStart = device?.slowToStart ?? false }
         if (device?.continuity ?? false) != inputIsContinuity { inputIsContinuity = device?.continuity ?? false }
+        let missing = PhonePresence.usbPhoneAttached() && !devices.contains(where: \.continuity)
+        if missing != phoneAttachedWithoutMic { phoneAttachedWithoutMic = missing }
     }
 
     // MARK: Providers & keys
